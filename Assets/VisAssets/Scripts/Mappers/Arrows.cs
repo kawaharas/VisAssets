@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.UI;
 using VisAssets.SciVis.Structured.Common;
 
 #if UNITY_EDITOR
@@ -203,6 +204,10 @@ namespace VisAssets.SciVis.Structured.Arrows
 		[SerializeField]
 		public SliceHelper sliceHelper = new SliceHelper();
 
+		private GameObject syncedPanel;
+		private int syncedAxis;
+		private float syncedSlice;
+
 		private struct SubMeshInfo
 		{
 			public Mesh      mesh;
@@ -313,6 +318,8 @@ namespace VisAssets.SciVis.Structured.Arrows
 
 		void LateUpdate()
 		{
+			SyncSliceUI();
+
 			if (cachedLocalPositions.Count == 0 || subMeshes.Count == 0) return;
 
 			Matrix4x4 localToWorld = transform.localToWorldMatrix;
@@ -452,8 +459,54 @@ namespace VisAssets.SciVis.Structured.Arrows
 			}
 		}
 
+		private void SyncSliceUI()
+		{
+			if (UIPanel == null || !UIPanel.activeInHierarchy)
+			{
+				syncedPanel = null;
+				return;
+			}
+
+			// The base Start creates the panel after InitModule, even before data is loaded.
+			if (sliceHelper != null &&
+				(syncedPanel != UIPanel || syncedAxis != sliceHelper.axis || syncedSlice != sliceHelper.slice))
+				ResetUI();
+		}
+
 		public override void ResetUI()
 		{
+			if (UIPanel == null || sliceHelper == null) return;
+
+			foreach (var selector in UIPanel.GetComponentsInChildren<UI.AxisSelector>(true))
+			{
+				var label = selector.transform.Find("Label")?.GetComponent<Text>();
+				int axis = label?.text switch
+				{
+					"I" => 0,
+					"J" => 1,
+					"K" => 2,
+					_ => -1
+				};
+				if (axis >= 0 && selector.TryGetComponent(out Toggle toggle))
+					toggle.SetIsOnWithoutNotify(axis == sliceHelper.axis);
+			}
+
+			var sliceSelector = UIPanel.GetComponentInChildren<UI.SliceSelector>(true);
+			if (sliceSelector != null)
+			{
+				if (sliceSelector.TryGetComponent(out Slider slider))
+					slider.SetValueWithoutNotify(sliceHelper.slice);
+
+				string text = sliceHelper.slice.ToString();
+				if (sliceSelector.inputField != null && sliceSelector.inputField.TryGetComponent(out InputField input))
+					input.SetTextWithoutNotify(text);
+				if (sliceSelector.placeholder != null && sliceSelector.placeholder.TryGetComponent(out Text placeholder))
+					placeholder.text = text;
+			}
+
+			syncedPanel = UIPanel;
+			syncedAxis = sliceHelper.axis;
+			syncedSlice = sliceHelper.slice;
 		}
 
 		void OnValidate()
