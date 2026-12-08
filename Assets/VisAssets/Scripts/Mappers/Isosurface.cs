@@ -188,7 +188,6 @@ namespace VisAssets.SciVis.Structured.Isosurface
 */
 		DataElement element;
 		int []  dims;
-		float[] coords;
 		float[] values;
 
 		[Range(0f, 1f)]
@@ -342,7 +341,6 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 			element = pdf.elements[0];
 			dims = element.dims;
-			coords = element.coords[3];
 			values = element.values;
 
 			PrepareDataBuffer();
@@ -403,9 +401,11 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		{
 			if (!useGPU) return;
 
-			int volumeSize = dims[0] * dims[1] * dims[2];
+			if (dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0) return;
 
-			if (volumeSize <= 0) return;
+			int volumeSize = checked(dims[0] * dims[1] * dims[2]);
+			if (values == null || values.Length < volumeSize)
+				throw new InvalidOperationException("Isosurface values do not cover the input grid.");
 
 			if (vramOptimization)
 			{
@@ -425,13 +425,15 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				Vector4[] cv = new Vector4[volumeSize];
 
 				Parallel.For(0, volumeSize, i => {
-					cv[i] = new Vector4(coords[i * 3 + 0], coords[i * 3 + 1], coords[i * 3 + 2], values[i]);
+					Vector3 position = GetCoordVec(i);
+					cv[i] = new Vector4(position.x, position.y, position.z, values[i]);
 				});
 
 				cvBufferSingle.SetData(cv);
 			}
 			else
 			{
+				int packedLength = checked(volumeSize * 13);
 				shader.DisableKeyword("VRAM_OPTIMIZATION_ON");
 
 				if (cvmBuffer == null || currentVolumeSize != volumeSize)
@@ -441,16 +443,17 @@ namespace VisAssets.SciVis.Structured.Isosurface
 						cvmBuffer.Dispose();
 					}
 
-					cvmBuffer = new ComputeBuffer(volumeSize * 13, sizeof(float));
+					cvmBuffer = new ComputeBuffer(packedLength, sizeof(float));
 					currentVolumeSize = volumeSize;
 				}
 
-				float[] cvmData = new float[volumeSize * 13];
+				float[] cvmData = new float[packedLength];
 
 				Parallel.For(0, volumeSize, i => {
-					cvmData[i * 13 + 0] = coords[i * 3 + 0];
-					cvmData[i * 13 + 1] = coords[i * 3 + 1];
-					cvmData[i * 13 + 2] = coords[i * 3 + 2];
+					Vector3 position = GetCoordVec(i);
+					cvmData[i * 13 + 0] = position.x;
+					cvmData[i * 13 + 1] = position.y;
+					cvmData[i * 13 + 2] = position.z;
 					cvmData[i * 13 + 3] = values[i];
 					for (int n = 4; n < 13; n++) cvmData[i * 13 + n] = 0;
 				});
@@ -550,9 +553,6 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		private int GetTriangleNum(int i) { return packedTables[i]; }
 		private int GetEdgeEndVert(int j, int i) { return packedTables[256 + j * 2 + i]; }
 		private int GetTriangle(int k, int j, int i) { return packedTables[256 + (12 * 2) + 3 * 4 * k + 3 * j + i]; }
-//		private int GetIndex(int i, int j, int k) { return (dims[1] * k + j) * dims[0] + i; }
-		private float GetCoord(int i, int j, int k, int axis) { return coords[GetIndex(i, j, k) * 3 + axis]; }
-//		private float GetValue(int i, int j, int k) { return values[GetIndex(i, j, k)]; }
 
 		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 		private int GetIndex(int i, int j, int k) { return (dims[1] * k + j) * dims[0] + i; }
@@ -563,8 +563,17 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 		private Vector3 GetCoordVec(int i, int j, int k)
 		{
-			int idx = GetIndex(i, j, k) * 3;
-			return new Vector3(coords[idx], coords[idx + 1], coords[idx + 2]);
+			return element.GetCoord(i, j, k);
+		}
+
+		private Vector3 GetCoordVec(int index)
+		{
+			// Decode the X-fastest index used by the values and GPU buffers.
+			int row = index / dims[0];
+			int k = row / dims[1];
+			int j = row - k * dims[1];
+			int i = index - row * dims[0];
+			return GetCoordVec(i, j, k);
 		}
 
 		private void VertIntPosition(int vert, ref int i, ref int j, ref int k)
