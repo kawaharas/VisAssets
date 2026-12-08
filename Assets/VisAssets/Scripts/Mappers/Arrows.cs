@@ -673,6 +673,13 @@ namespace VisAssets.SciVis.Structured.Arrows
 
 			float[] slicedata = new float[slice_w * slice_h * 3];
 
+			bool sliceX = sliceHelper.axis == 0;
+			bool sliceY = sliceHelper.axis == 1;
+			bool sliceZ = !sliceX && !sliceY;
+			int stepX = sliceX ? 1 : 0;
+			int stepY = sliceY ? 1 : 0;
+			int stepZ = sliceZ ? 1 : 0;
+
 			for (int n = 0; n < 3; n++)
 			{
 				if (n >= elements.Length || !elements[n].isActive) continue;
@@ -718,24 +725,15 @@ namespace VisAssets.SciVis.Structured.Arrows
 
 						if (n == activeElements[0])
 						{
-							float[] coord3 = element.coords[3];
-							Vector3 pos    = Vector3.zero;
+							int ix = sliceX ? idx : i;
+							int iy = sliceX ? i : (sliceY ? idx : j);
+							int iz = sliceZ ? idx : j;
+							Vector3 pos = element.GetCoord(ix, iy, iz);
 
-							if (slice_d == 1)
+							if (slice_d != 1)
 							{
-								pos = new Vector3(
-									coord3[idx0 * 3 + 0],
-									coord3[idx0 * 3 + 1],
-									coord3[idx0 * 3 + 2]
-								);
-							}
-							else
-							{
-								pos = new Vector3(
-									coord3[idx0 * 3 + 0] + (coord3[idx1 * 3 + 0] - coord3[idx0 * 3 + 0]) * ratio,
-									coord3[idx0 * 3 + 1] + (coord3[idx1 * 3 + 1] - coord3[idx0 * 3 + 1]) * ratio,
-									coord3[idx0 * 3 + 2] + (coord3[idx1 * 3 + 2] - coord3[idx0 * 3 + 2]) * ratio
-								);
+								Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
+								pos = pos + (next - pos) * ratio;
 							}
 
 							cachedLocalPositions.Add(pos);

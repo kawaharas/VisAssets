@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.UI;
 using VisAssets.SciVis.Structured.Common;
 #if UNITY_EDITOR
 using UnityEditor;
@@ -190,6 +191,9 @@ namespace VisAssets.SciVis.Structured.Slicer
 		List<int>     triangles;
 		List<Vector2> texture_uv;
 		private Material instancedMaterial;
+		private GameObject syncedPanel;
+		private int syncedAxis;
+		private float syncedSlice;
 
 		Texture2D texture;
 		Color[]   texcolor;
@@ -253,8 +257,54 @@ namespace VisAssets.SciVis.Structured.Slicer
 			sliceHelper.Reset(element);
 		}
 
+		private void LateUpdate()
+		{
+			if (UIPanel == null || !UIPanel.activeInHierarchy)
+			{
+				syncedPanel = null;
+				return;
+			}
+
+			// The base Start creates the panel after InitModule, even before data is loaded.
+			if (sliceHelper != null &&
+				(syncedPanel != UIPanel || syncedAxis != sliceHelper.axis || syncedSlice != sliceHelper.slice))
+				ResetUI();
+		}
+
 		public override void ResetUI()
 		{
+			if (UIPanel == null || sliceHelper == null) return;
+
+			foreach (var selector in UIPanel.GetComponentsInChildren<UI.AxisSelector>(true))
+			{
+				var label = selector.transform.Find("Label")?.GetComponent<Text>();
+				int axis = label?.text switch
+				{
+					"I" => 0,
+					"J" => 1,
+					"K" => 2,
+					_ => -1
+				};
+				if (axis >= 0 && selector.TryGetComponent(out Toggle toggle))
+					toggle.SetIsOnWithoutNotify(axis == sliceHelper.axis);
+			}
+
+			var sliceSelector = UIPanel.GetComponentInChildren<UI.SliceSelector>(true);
+			if (sliceSelector != null)
+			{
+				if (sliceSelector.TryGetComponent(out Slider slider))
+					slider.SetValueWithoutNotify(sliceHelper.slice);
+
+				string text = sliceHelper.slice.ToString();
+				if (sliceSelector.inputField != null && sliceSelector.inputField.TryGetComponent(out InputField input))
+					input.SetTextWithoutNotify(text);
+				if (sliceSelector.placeholder != null && sliceSelector.placeholder.TryGetComponent(out Text placeholder))
+					placeholder.text = text;
+			}
+
+			syncedPanel = UIPanel;
+			syncedAxis = sliceHelper.axis;
+			syncedSlice = sliceHelper.slice;
 		}
 
 		private void OnDestroy()
@@ -398,6 +448,13 @@ namespace VisAssets.SciVis.Structured.Slicer
 			float   values_min  = element.min;
 			float   values_diff = element.max - values_min;
 
+			bool sliceX = sliceHelper.axis == 0;
+			bool sliceY = sliceHelper.axis == 1;
+			bool sliceZ = !sliceX && !sliceY;
+			int stepX = sliceX ? 1 : 0;
+			int stepY = sliceY ? 1 : 0;
+			int stepZ = sliceZ ? 1 : 0;
+
 			for (int j = 0; j < slice_h; j++)
 			{
 				for (int i = 0; i < slice_w; i++)
@@ -458,23 +515,18 @@ namespace VisAssets.SciVis.Structured.Slicer
 						texcolor[slice_w * j + i] = GetColor(color);
 					}
 
-					float[] coord3 = element.coords[3];
-					float   v0, v1, v2;
+					int ix = sliceX ? idx : i;
+					int iy = sliceX ? i : (sliceY ? idx : j);
+					int iz = sliceZ ? idx : j;
+					Vector3 pos = element.GetCoord(ix, iy, iz);
 
-					if (slice_d == 1)
+					if (slice_d != 1)
 					{
-						v0 = coord3[idx0 * 3 + 0];
-						v1 = coord3[idx0 * 3 + 1];
-						v2 = coord3[idx0 * 3 + 2];
-					}
-					else
-					{
-						v0 = coord3[idx0 * 3 + 0] + (coord3[idx1 * 3 + 0] - coord3[idx0 * 3 + 0]) * ratio;
-						v1 = coord3[idx0 * 3 + 1] + (coord3[idx1 * 3 + 1] - coord3[idx0 * 3 + 1]) * ratio;
-						v2 = coord3[idx0 * 3 + 2] + (coord3[idx1 * 3 + 2] - coord3[idx0 * 3 + 2]) * ratio;
+						Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
+						pos = pos + (next - pos) * ratio;
 					}
 
-					vertices.Add(new Vector3(v0, v1, v2));
+					vertices.Add(pos);
 				}
 			}
 

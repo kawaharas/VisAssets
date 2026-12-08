@@ -370,6 +370,13 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 			float[] values = element.values;
 
+			bool sliceX = sliceHelper.axis == 0;
+			bool sliceY = sliceHelper.axis == 1;
+			bool sliceZ = !sliceX && !sliceY;
+			int stepX = sliceX ? 1 : 0;
+			int stepY = sliceY ? 1 : 0;
+			int stepZ = sliceZ ? 1 : 0;
+
 			for (int j = 0; j < slice_h; j++)
 			{
 				for (int i = 0; i < slice_w; i++)
@@ -409,19 +416,18 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 					gridValues[i, j] = is_undef ? float.NaN : ansf;
 
-					float[] coord3 = element.coords[3];
-					if (slice_d == 1)
+					int ix = sliceX ? idx : i;
+					int iy = sliceX ? i : (sliceY ? idx : j);
+					int iz = sliceZ ? idx : j;
+					Vector3 pos = element.GetCoord(ix, iy, iz);
+
+					if (slice_d != 1)
 					{
-						gridPositions[i, j] = new Vector3(coord3[idx0 * 3 + 0], coord3[idx0 * 3 + 1], coord3[idx0 * 3 + 2]);
+						Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
+						pos = pos + (next - pos) * ratio;
 					}
-					else
-					{
-						gridPositions[i, j] = new Vector3(
-							coord3[idx0 * 3 + 0] + (coord3[idx1 * 3 + 0] - coord3[idx0 * 3 + 0]) * ratio,
-							coord3[idx0 * 3 + 1] + (coord3[idx1 * 3 + 1] - coord3[idx0 * 3 + 1]) * ratio,
-							coord3[idx0 * 3 + 2] + (coord3[idx1 * 3 + 2] - coord3[idx0 * 3 + 2]) * ratio
-						);
-					}
+
+					gridPositions[i, j] = pos;
 				}
 			}
 

@@ -149,6 +149,12 @@ namespace VisAssets.SciVis.Structured.Common
 				prev_value = value;
 				prev_axis  = axis;
 			}
+			else if (value_min == value_max)
+			{
+				value = prev_value = value_min;
+				slices[axis].value = value;
+				slices[axis].slider = prev_slice = slice;
+			}
 			else
 			{
 				if (value != prev_value)
@@ -166,6 +172,7 @@ namespace VisAssets.SciVis.Structured.Common
 				{
 					value = value_min + (value_max - value_min) * slice;
 					prev_slice = slice;
+					prev_value = value;
 
 					// Update internal memory
 					slices[axis].slider = slice;
@@ -214,13 +221,14 @@ namespace VisAssets.SciVis.Structured.Common
 		/// </summary>
 		public int GetIndexOfCuttingEdge(DataElement element, out float ratio)
 		{
-			int idx = 0;
 			ratio = 0;
+			int size = element.dims[axis];
+			if (size == 1) return 0;
 
+			int idx = 0;
 			if (element.fieldType == FieldType.RECTILINEAR)
 			{
 				float[] coord = element.coords[axis];
-				int size = element.dims[axis];
 				bool isAscending = coord.First() < coord.Last();
 
 				for (int i = 0; i < size - 1; i++)
@@ -290,20 +298,27 @@ namespace VisAssets.SciVis.Structured.Common
 		/// </summary>
 		public void GetIndices(int i, int j, int slice_w, int slice_h, int slice_d, int idx, out int idx0, out int idx1)
 		{
-			if (axis == 0)
+			checked
 			{
-				idx0 = slice_d * (slice_w * j + i) + idx;
-				idx1 = idx0 + 1;
-			}
-			else if (axis == 1)
-			{
-				idx0 = slice_w * slice_d * j + i + slice_w * idx;
-				idx1 = idx0 + slice_w;
-			}
-			else
-			{
-				idx0 = slice_w * slice_h * idx + slice_w * j + i;
-				idx1 = idx0 + slice_w * slice_h;
+				if (slice_d == 1)
+				{
+					idx0 = idx1 = slice_w * j + i;
+				}
+				else if (axis == 0)
+				{
+					idx0 = slice_d * (slice_w * j + i) + idx;
+					idx1 = idx0 + 1;
+				}
+				else if (axis == 1)
+				{
+					idx0 = slice_w * slice_d * j + i + slice_w * idx;
+					idx1 = idx0 + slice_w;
+				}
+				else
+				{
+					idx0 = slice_w * slice_h * idx + slice_w * j + i;
+					idx1 = idx0 + slice_w * slice_h;
+				}
 			}
 		}
 	}
