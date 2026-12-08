@@ -302,16 +302,18 @@ namespace VisAssets.SciVis.Structured.Downsize
 			nDims[1] = Mathf.Clamp(capY, 1, oDims[1]);
 			nDims[2] = Mathf.Clamp(capZ, 1, oDims[2]);
 
+			int pointCount = checked(nDims[0] * nDims[1] * nDims[2]);
+			// SetCoords still expands axis coordinates, so check the XYZ size for every output.
+			int xyzCount = checked(pointCount * 3);
 			dst.SetDims(nDims[0], nDims[1], nDims[2]);
 
-			// Pre-allocate list capacities to completely eliminate dynamic resizing overhead during loops
 			List<float>[] icoords = new List<float>[4];
 			icoords[0] = new List<float>(nDims[0]);
 			icoords[1] = new List<float>(nDims[1]);
 			icoords[2] = new List<float>(nDims[2]);
-			icoords[3] = new List<float>(nDims[0] * nDims[1] * nDims[2] * 3);
+			icoords[3] = new List<float>(src.fieldType == FieldType.IRREGULAR ? xyzCount : 0);
 
-			List<float> newValues = new List<float>(nDims[0] * nDims[1] * nDims[2]);
+			List<float> newValues = new List<float>(pointCount);
 
 			// ==========================================================
 			// Branch 1: Rectilinear or Uniform Grid (Interpolation in physical space)
@@ -327,19 +329,6 @@ namespace VisAssets.SciVis.Structured.Downsize
 					for (int j = 0; j < nDims[i]; j++)
 					{
 						icoords[i].Add(imin + delta * j);
-					}
-				}
-
-				for (int k = 0; k < nDims[2]; k++)
-				{
-					for (int j = 0; j < nDims[1]; j++)
-					{
-						for (int i = 0; i < nDims[0]; i++)
-						{
-							icoords[3].Add(icoords[0][i]);
-							icoords[3].Add(icoords[1][j]);
-							icoords[3].Add(icoords[2][k]);
-						}
 					}
 				}
 
