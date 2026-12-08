@@ -345,18 +345,7 @@ namespace VisAssets.SciVis.Structured.Remap
 			for (int i = 0; i < ny; i++) newCoords[1].Add(minY + dy * i);
 			for (int i = 0; i < nz; i++) newCoords[2].Add(minZ + dz * i);
 
-			for (int k = 0; k < nz; k++)
-			{
-				for (int j = 0; j < ny; j++)
-				{
-					for (int i = 0; i < nx; i++)
-					{
-						newCoords[3].Add(newCoords[0][i]);
-						newCoords[3].Add(newCoords[1][j]);
-						newCoords[3].Add(newCoords[2][k]);
-					}
-				}
-			}
+			// Leave slot 3 empty for SetCoords to populate while compatibility requires it.
 
 			// 6. Update DataElement
 			dst.SetDims(nx, ny, nz);
