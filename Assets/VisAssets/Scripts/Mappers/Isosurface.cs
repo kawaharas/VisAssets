@@ -295,9 +295,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 				mesh.SetVertexBufferParams(maximumVertexNum, vp, vn, vc);
 				mesh.SetIndexBufferParams(maximumVertexNum, IndexFormat.UInt32);
-				mesh.SetSubMesh(0, new SubMeshDescriptor(0, maximumVertexNum), MeshUpdateFlags.DontRecalculateBounds);
-
-				vertexBuffer = mesh.GetVertexBuffer(0);
+				mesh.subMeshCount = 1;
 				indices = new int[maximumVertexNum];
 
 				for (int i = 0; i < maximumVertexNum; i++)
@@ -307,6 +305,8 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 				mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
 				mesh.SetIndices(indices, MeshTopology.Triangles, 0);
+				mesh.SetSubMesh(0, new SubMeshDescriptor(0, 0, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
+				vertexBuffer = mesh.GetVertexBuffer(0);
 			}
 
 			UpdateMaterialShader();
@@ -536,13 +536,15 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 			if (!reqCount.hasError)
 			{
-				triCount = (int)reqCount.GetData<uint>()[0];
+				uint generatedTriangleCount = reqCount.GetData<uint>()[0];
+				triCount = (int)Math.Min(generatedTriangleCount, (uint)int.MaxValue);
 
-				int validVertexCount = Mathf.Clamp(triCount * 3, 3, maximumVertexNum);
+				int drawableTriangleCount = (int)Math.Min(generatedTriangleCount, (uint)(maximumVertexNum / 3));
+				int indexCount = drawableTriangleCount * 3;
 
 				if (mesh != null)
 				{
-					mesh.SetSubMesh(0, new SubMeshDescriptor(0, validVertexCount, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
+					mesh.SetSubMesh(0, new SubMeshDescriptor(0, indexCount, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
 				}
 			}
 
