@@ -279,13 +279,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			for (int i = 0; i < data.vlen; i++)
 			{
 				df.elements[i].SetDims(data.dims);
+				df.elements[i].SetFieldType(data.fieldType);
 				df.elements[i].SetCoords(data.coords);
 				if (useUndef)
 				{
 					df.elements[i].SetUndef(undef);
 				}
 				df.elements[i].SetValues(data.values[i]);
-				df.elements[i].SetFieldType(data.fieldType);
 				df.elements[i].SetActive(true);
 			}
 		}
@@ -427,9 +427,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			for (int i = 0; i < vlen; i++)
 			{
 				df.elements[i].SetDims(dims);
+				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 				df.elements[i].SetCoords(coords);
 				df.elements[i].SetValues(values[i]);
-				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 				df.elements[i].SetActive(true);
 			}
 		}

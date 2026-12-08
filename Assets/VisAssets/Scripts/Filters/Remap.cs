@@ -360,9 +360,9 @@ namespace VisAssets.SciVis.Structured.Remap
 
 			// 6. Update DataElement
 			dst.SetDims(nx, ny, nz);
+			dst.SetFieldType(FieldType.UNIFORM);
 			dst.SetCoords(newCoords);
 			dst.SetValues(newValues);
-			dst.fieldType = FieldType.UNIFORM;
 
 			// Apply manually calculated Min/Max
 			dst.min = vMin != float.MaxValue ? vMin : 0f;

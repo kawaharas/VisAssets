@@ -160,6 +160,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			df.CreateElements(1);
 			df.elements[0].SetDims(dims); 
+			df.elements[0].SetFieldType(FieldType.UNIFORM);
 			df.elements[0].SetCoords(coords);
 			if (useUndef)
 			{
@@ -167,7 +168,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 			df.elements[0].SetValues(values);
 			df.elements[0].SetVarName(varname);
-			df.elements[0].SetFieldType(FieldType.UNIFORM);
 			df.elements[0].SetActive(true);
 		}
 	}

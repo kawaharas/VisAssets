@@ -428,6 +428,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				if (levels == meta.dims[2])
 				{
 					df.elements[i].SetDims(new List<int> { meta.dims[0], meta.dims[1], meta.dims[2] });
+					df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 					df.elements[i].SetCoords(coords);
 				}
 				else
@@ -458,11 +459,11 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 
 					df.elements[i].SetDims(new List<int> { meta.dims[0], meta.dims[1], levels });
+					df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 					df.elements[i].SetCoords(coords_tmp);
 				}
 
 				df.elements[i].SetSteps(meta.dims[3]);
-				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 				df.elements[i].varName = meta.varInfo[i].description;
 
 				if (useUndef)

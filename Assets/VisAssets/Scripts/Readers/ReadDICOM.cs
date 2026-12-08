@@ -628,13 +628,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			for (int i = 0; i < vlen; i++)
 			{
 				df.elements[i].SetDims(dims);
+				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 				df.elements[i].SetCoords(coords);
 				
 				if (useUndef) df.elements[i].SetUndef(undef);
 				
 				df.elements[i].SetValues(volumeValues); 
 				
-				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
 				df.elements[i].SetVarName("CT_Density");
 				df.elements[i].SetActive(true);
 			}

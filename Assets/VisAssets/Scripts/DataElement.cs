@@ -188,12 +188,42 @@ namespace VisAssets
 
 		public Vector3 GetCoord(int ix, int iy, int iz)
 		{
-			var idx = iz * dims[1] * dims[0] + iy * dims[0] + ix;
-			var ox = coords[3][idx * 3 + 0];
-			var oy = coords[3][idx * 3 + 1];
-			var oz = coords[3][idx * 3 + 2];
+			if (ix < 0 || ix >= dims[0])
+				throw new ArgumentOutOfRangeException(nameof(ix));
+			if (iy < 0 || iy >= dims[1])
+				throw new ArgumentOutOfRangeException(nameof(iy));
+			if (iz < 0 || iz >= dims[2])
+				throw new ArgumentOutOfRangeException(nameof(iz));
 
-			return new Vector3(ox, oy, oz);
+			switch (fieldType)
+			{
+				case FieldType.UNIFORM:
+				case FieldType.RECTILINEAR:
+					if (ix >= coords[0].Length)
+						throw new ArgumentOutOfRangeException(nameof(ix));
+					if (iy >= coords[1].Length)
+						throw new ArgumentOutOfRangeException(nameof(iy));
+					if (iz >= coords[2].Length)
+						throw new ArgumentOutOfRangeException(nameof(iz));
+
+					return new Vector3(coords[0][ix], coords[1][iy], coords[2][iz]);
+
+				case FieldType.IRREGULAR:
+				{
+					float[] xyz = coords[3];
+					long row = (long)iz * dims[1] + iy;
+					long pointCount = xyz.Length / 3;
+					// Check the row before multiplying by the grid width.
+					if (row > pointCount / dims[0] || row * dims[0] + ix >= pointCount)
+						throw new IndexOutOfRangeException("Grid point is outside the irregular coordinate array.");
+
+					int offset = (int)((row * dims[0] + ix) * 3);
+					return new Vector3(xyz[offset], xyz[offset + 1], xyz[offset + 2]);
+				}
+
+				default:
+					throw new NotSupportedException($"Coordinate lookup is not supported for field type {fieldType}.");
+			}
 		}
 	}
 }

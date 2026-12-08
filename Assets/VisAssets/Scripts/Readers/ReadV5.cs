@@ -254,8 +254,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				if (!def.isVector)
 				{
 					df.elements[elementCounter].SetDims(new List<int>(meta.dims));
-					df.elements[elementCounter].SetCoords(coords);
 					df.elements[elementCounter].SetFieldType(FieldType.RECTILINEAR);
+					df.elements[elementCounter].SetCoords(coords);
 					df.elements[elementCounter].varName = def.label.Replace("\\n", " ");
 					df.elements[elementCounter].SetSteps(meta.ntime);
 					fieldInfo.ElementIndices[0] = elementCounter;
@@ -268,8 +268,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					for (int i = 0; i < 3; i++)
 					{
 						df.elements[elementCounter].SetDims(new List<int>(meta.dims));
-						df.elements[elementCounter].SetCoords(coords);
 						df.elements[elementCounter].SetFieldType(FieldType.RECTILINEAR);
+						df.elements[elementCounter].SetCoords(coords);
 						df.elements[elementCounter].varName = (def.label + axisNames[i]).Replace("\\n", " ");
 						df.elements[elementCounter].SetSteps(meta.ntime);
 						fieldInfo.ElementIndices[i] = elementCounter;
