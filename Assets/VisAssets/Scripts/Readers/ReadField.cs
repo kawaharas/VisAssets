@@ -165,7 +165,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 
 			// Store the parsing result in DataField on the main thread
-			ApplyParsedData(parseTask.Result);
+			ParsedTextData data = parseTask.Result;
+			if (data == null) yield break;
+			ApplyParsedData(data);
 
 			yield return StartCoroutine(CalcStatsForCurrentElementsRoutine());
 
@@ -189,28 +191,41 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				using (StringReader streamReader = new StringReader(textString))
 				{
 					string line = streamReader.ReadLine();
-					string[] stringList = line.Split(',');
-					int ndim = stringList.Length;
+					string[] stringList = line?.Split(',');
+					if (stringList == null || stringList.Length != 3)
+						throw new FormatException("Expected three grid dimensions in the header.");
+
 					int size = 1;
 
-					for (int i = 0; i < ndim; i++)
+					for (int axis = 0; axis < 3; axis++)
 					{
-						int tmp = int.Parse(stringList[i]);
-						result.dims.Add(tmp);
-						size *= tmp;
+						int dimension = int.Parse(stringList[axis]);
+						if (dimension <= 0)
+							throw new FormatException("Grid dimensions must be positive.");
+
+						result.dims.Add(dimension);
+						size = checked(size * dimension);
 					}
+
+					// SetCoords still represents every grid point with three floats.
+					if (size > int.MaxValue / 3)
+						throw new FormatException("The grid is too large for the coordinate array.");
+
+					int expectedColumns = 0;
 
 					for (int i = 0; i < size; i++)
 					{
 						line = streamReader.ReadLine();
 
-						if (string.IsNullOrEmpty(line)) continue;
+						if (string.IsNullOrWhiteSpace(line))
+							throw new FormatException($"Missing grid record {i + 1} of {size}.");
 
 						stringList = line.Split(',');
 						int column = stringList.Length;
 
 						if (i == 0)
 						{
+							expectedColumns = column;
 							if (column <= 3)
 							{
 								result.vlen = column;
@@ -228,6 +243,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 								result.values[j] = new List<float>();
 							}
 						}
+
+						if (column != expectedColumns)
+							throw new FormatException($"Grid record {i + 1} must have {expectedColumns} columns.");
 
 						if (result.fieldType == FieldType.UNIFORM)
 						{
@@ -248,6 +266,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 							}
 						}
 					}
+
+					while ((line = streamReader.ReadLine()) != null)
+					{
+						if (!string.IsNullOrWhiteSpace(line))
+							throw new FormatException($"Found extra records after {size} grid points.");
+					}
 				}
 			}
 			catch (Exception e)
@@ -256,8 +280,15 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				return null;
 			}
 
-			// For safety, recheck if the field type is irregular or rectilinear
-			if (result.fieldType == FieldType.IRREGULAR)
+			if (result.fieldType == FieldType.UNIFORM)
+			{
+				for (int axis = 0; axis < 3; axis++)
+				{
+					for (int i = 0; i < result.dims[axis]; i++)
+						result.coords[axis].Add(i);
+				}
+			}
+			else if (result.fieldType == FieldType.IRREGULAR)
 			{
 				if (RecheckCoordinate(result.coords, result.dims))
 				{
