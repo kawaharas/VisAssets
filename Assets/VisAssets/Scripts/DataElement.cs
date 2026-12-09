@@ -17,6 +17,8 @@ namespace VisAssets
 		public float[][] coords;
 		[System.NonSerialized]
 		public float[]   values;
+		[System.NonSerialized]
+		private LargeFloatArray largeValues;
 		public float     scale;
 		
 		public float     min;
@@ -185,6 +187,81 @@ namespace VisAssets
 			fieldType = type;
 		}
 
+		// Legacy field writes cannot be intercepted. Use the replacement APIs and ClearValues
+		// to release the previous storage. A non-null legacy array takes precedence.
+		public bool HasValues => ValueCount > 0;
+		public int ValueCount => values?.Length ?? largeValues?.Length ?? 0;
+
+		public float GetValue(int linearIndex)
+		{
+			float[] contiguous = values;
+			if (contiguous != null)
+			{
+				if ((uint)linearIndex >= (uint)contiguous.Length)
+					throw new ArgumentOutOfRangeException(nameof(linearIndex));
+				return contiguous[linearIndex];
+			}
+
+			var storage = largeValues;
+			if (storage == null)
+				throw new InvalidOperationException("No values have been set.");
+
+			return storage[linearIndex];
+		}
+
+		/// <summary>
+		/// Replaces the current values with completed, read-only storage without copying it.
+		/// The caller controls activation after validating the rest of the element.
+		/// </summary>
+		public void SetLargeValues(LargeFloatArray storage)
+		{
+			if (storage == null) throw new ArgumentNullException(nameof(storage));
+			ValidateValueCount(storage.Length, nameof(storage));
+
+			largeValues = storage;
+			values = null;
+		}
+
+		/// <summary>
+		/// Replaces the current values with a completed array without copying it.
+		/// After a successful call the caller must treat the array as read-only,
+		/// including through any retained references.
+		/// </summary>
+		public void AdoptValues(float[] data)
+		{
+			if (data == null) throw new ArgumentNullException(nameof(data));
+			ValidateValueCount(data.Length, nameof(data));
+
+			SetContiguousValues(data);
+		}
+
+		/// <summary>
+		/// Releases this element's references to all value storage.
+		/// The caller controls activation and publication separately.
+		/// </summary>
+		public void ClearValues()
+		{
+			SetContiguousValues(null);
+		}
+
+		private void ValidateValueCount(int valueCount, string parameterName)
+		{
+			if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
+				throw new InvalidOperationException("Value storage requires three positive grid dimensions.");
+
+			long pointCount = checked((long)dims[0] * dims[1] * dims[2]);
+			if (pointCount > int.MaxValue)
+				throw new OverflowException("The grid point count exceeds Int32.MaxValue.");
+			if (pointCount != valueCount)
+				throw new ArgumentException("The value count must match the grid dimensions.", parameterName);
+		}
+
+		private void SetContiguousValues(float[] data)
+		{
+			largeValues = null;
+			values = data;
+		}
+
 		public void SetValues(List<float> v)
 		{
 			if (size == 0)
@@ -192,7 +269,7 @@ namespace VisAssets
 				Debug.Log("Error in SetValues in DataElement. You must call SetDims in advance\n");
 				return;
 			}
-			values = v.ToArray();
+			SetContiguousValues(v.ToArray());
 		}
 
 		public void SetValues(float[] v)
@@ -202,8 +279,9 @@ namespace VisAssets
 				Debug.Log("Error in SetValues in DataElement. You must call SetDims in advance\n");
 				return;
 			}
-			values = new float[v.Length];
-			Array.Copy(v, values, v.Length);
+			var copy = new float[v.Length];
+			Array.Copy(v, copy, v.Length);
+			SetContiguousValues(copy);
 		}
 
 		public void SetVarName(string str)
