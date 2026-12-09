@@ -29,6 +29,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		SerializedProperty particleCount;
 		SerializedProperty integrationMethod;
 		SerializedProperty speedScale;
+		SerializedProperty maxIntegrationTimeStep;
 		SerializedProperty trailLength;
 //		SerializedProperty flowShader;
 		SerializedProperty builtinMaterial;
@@ -46,6 +47,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 			particleCount     = serializedObject.FindProperty("particleCount");
 			integrationMethod = serializedObject.FindProperty("integrationMethod");
 			speedScale        = serializedObject.FindProperty("speedScale");
+			maxIntegrationTimeStep = serializedObject.FindProperty("maxIntegrationTimeStep");
 			trailLength       = serializedObject.FindProperty("trailLength");
 //			flowShader        = serializedObject.FindProperty("flowShader");
 			builtinMaterial   = serializedObject.FindProperty("builtinMaterial");
@@ -144,6 +146,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 			GUILayout.Space(5f);
 
+			EditorGUILayout.PropertyField(maxIntegrationTimeStep, new GUIContent("Max Integration Step (s)"));
 			EditorGUILayout.PropertyField(trailLength,   new GUIContent("Trail Length"));
 
 			if (EditorGUI.EndChangeCheck())
@@ -245,6 +248,13 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		public float speedScale    = 20f;
 		public float trailLength   = 1.0f;
 
+		private const float DefaultIntegrationTimeStepLimit = 0.02f;
+		private const float MinIntegrationTimeStepLimit = 0.001f;
+		private const float MaxIntegrationTimeStepLimit = 0.1f;
+
+		[SerializeField, Range(MinIntegrationTimeStepLimit, MaxIntegrationTimeStepLimit)]
+		private float maxIntegrationTimeStep = DefaultIntegrationTimeStepLimit;
+
 		private Particle[] particles;
 		private Material   sharedMaterial;
 
@@ -338,7 +348,9 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 		public override int BodyFunc()
 		{
-			ReSetParameters();
+			// The mapper has already reset for a parent change and clears that flag after BodyFunc.
+			if (activation == null || activation.GetParentChanged() != ModuleState.PARAMETER_CHANGED)
+				ReSetParameters();
 
 			return 1;
 		}
@@ -356,10 +368,10 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 				if (activeElements.Count == 0 || particles == null) return;
 			}
 
-			float dt = Time.deltaTime;
+			float integrationDt = GetIntegrationTimeStep(Time.deltaTime, out float elapsedDt);
 			bool shiftHistory = false;
 
-			recordTimer -= dt;
+			recordTimer -= elapsedDt;
 
 			if (recordTimer <= 0f)
 			{
@@ -381,7 +393,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 					return;
 				}
 
-				p.life += dt;
+				p.life += elapsedDt;
 
 				Vector3 deltaPos   = Vector3.zero;
 				float   currentMag = 0f;
@@ -394,7 +406,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 					if (isValid)
 					{
 						v = ApplyRestriction(v, currentAxis);
-						deltaPos = v * speedScale * dt;
+						deltaPos = v * speedScale * integrationDt;
 						currentMag = v.magnitude;
 					}
 					else
@@ -405,7 +417,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 				}
 				else // 4th Order Runge-Kutta
 				{
-					float h = speedScale * dt;
+					float h = speedScale * integrationDt;
 					bool v1Valid, v2Valid, v3Valid, v4Valid;
 
 					Vector3 k1 = ApplyRestriction(GetVelocityAt(p.pos, out v1Valid), currentAxis);
@@ -450,6 +462,18 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 			});
 
 			BuildDynamicMesh();
+		}
+
+		private float GetIntegrationTimeStep(float frameDt, out float elapsedDt)
+		{
+			elapsedDt = IsFinite(frameDt) && frameDt >= 0f ? frameDt : 0f;
+
+			float limit = maxIntegrationTimeStep;
+			if (!IsFinite(limit) || limit <= 0f)
+				limit = DefaultIntegrationTimeStepLimit;
+
+			limit = Mathf.Clamp(limit, MinIntegrationTimeStepLimit, MaxIntegrationTimeStepLimit);
+			return Mathf.Min(elapsedDt, limit);
 		}
 
 		public override void SetParameters()
