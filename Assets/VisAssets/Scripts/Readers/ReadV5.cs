@@ -116,6 +116,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		private V5Metadata meta;
 		private List<float>[] coords;
 		private int currentParsedStep = -1;
+		private int pendingStep = -1;
+		private int stepRequestVersion;
 		private string cachedDataSource = "";
 		private bool isGeometryInitialized = false;
 
@@ -174,6 +176,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			cachedDataSource = dataSource;
 			currentParsedStep = -1;
+			pendingStep = -1;
+			stepRequestVersion++;
+			stepCaches = null;
 			isGeometryInitialized = false;
 
 			StartCoroutine(Load());
@@ -198,9 +203,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			meta = ParseV5Metadata(v5Text);
 			ParsedNTime = meta.ntime;
 
-			if (meta.dims[0] * meta.dims[1] * meta.dims[2] == 0) yield break;
-
-			stepCaches = new StepCache[meta.ntime];
+			int[] dims = meta.dims;
+			long planeSize = (long)dims[0] * dims[1];
+			if (dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0 || planeSize > int.MaxValue / dims[2])
+			{
+				Debug.LogError("[ReadV5] Grid dimensions must be positive and fit in the supported point count.");
+				yield break;
+			}
 
 			coords = new List<float>[4];
 			for (int i = 0; i < 4; i++)
@@ -232,6 +241,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 
 			int totalElements = meta.scalars.Count + (meta.vectors.Count * 3);
+			df.dataLoaded = false;
 			df.CreateElements(totalElements);
 			df.upAxis = DataField.UpAxis.Z;
 
@@ -276,12 +286,14 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				logicalFields.Add(fieldInfo);
 			}
 
+			var caches = new StepCache[meta.ntime];
+			stepCaches = caches;
 			InitAnimator();
 
 			int initialStep = currentStep > 0 ? currentStep : 0;
 			yield return StartCoroutine(SetDataAsync(initialStep));
 
-			if (enableMemoryCache)
+			if (enableMemoryCache && stepCaches == caches)
 			{
 				Debug.Log("[ReadV5] Starting background cache preload...");
 				StartCoroutine(PreloadAllCachesRoutine());
@@ -293,9 +305,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		private IEnumerator PreloadAllCachesRoutine()
 		{
-			for (int s = 0; s < meta.ntime; s++)
+			StepCache[] caches = stepCaches;
+			for (int s = 0; stepCaches == caches && enableMemoryCache && s < caches.Length; s++)
 			{
-				if (stepCaches[s] != null) continue;
+				if (caches[s] != null) continue;
 
 				yield return StartCoroutine(BuildCacheForStepAsync(s));
 			}
@@ -305,8 +318,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		public override void SetData(int step)
 		{
-			if (meta.dims == null || df.elements == null) return;
-			if (step == currentParsedStep) return;
+			if (stepCaches == null || df.elements == null) return;
+			if (step == pendingStep || (pendingStep < 0 && df.dataLoaded && step == currentParsedStep)) return;
 
 			StartCoroutine(SetDataAsync(step));
 		}
@@ -316,53 +329,82 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		private IEnumerator SetDataAsync(int step)
 		{
-			if (step < 0 || step >= meta.ntime) yield break;
+			StepCache[] caches = stepCaches;
+			if (caches == null || step < 0 || step >= caches.Length) yield break;
 
-			currentParsedStep = step;
-			df.dataLoaded = false;
-
-			if (enableMemoryCache && stepCaches != null && stepCaches[step] != null)
+			int requestVersion = ++stepRequestVersion;
+			pendingStep = step;
+			DataElement[] elements = df.elements;
+			StepCache cache = enableMemoryCache ? caches[step] : null;
+			if (cache == null)
 			{
-				StepCache cache = stepCaches[step];
-				for (int i = 0; i < df.elements.Length; i++)
-				{
-					df.elements[i].values = cache.values[i];
-					df.elements[i].min = cache.mins[i];
-					df.elements[i].max = cache.maxs[i];
-					df.elements[i].average = cache.averages[i];
-					df.elements[i].variance = cache.variances[i];
-					df.elements[i].SetActive(true);
-				}
+				yield return StartCoroutine(BuildCacheForStepAsync(step, result => cache = result));
+			}
 
-				ApplyLoadedData();
+			if (requestVersion != stepRequestVersion || stepCaches != caches || df.elements != elements)
+				yield break;
+
+			pendingStep = -1;
+			if (cache == null || !ValidateStepValues(step, cache.values, elements))
+			{
+				if (cache != null && caches[step] == cache) caches[step] = null;
+				df.dataLoaded = currentParsedStep >= 0;
 				yield break;
 			}
 
-			yield return StartCoroutine(BuildCacheForStepAsync(step));
-
-			if (stepCaches[step] != null)
+			df.dataLoaded = false;
+			for (int i = 0; i < elements.Length; i++)
 			{
-				StepCache cache = stepCaches[step];
-				for (int i = 0; i < df.elements.Length; i++)
+				// The cache and the element share this array as read-only data.
+				elements[i].AdoptValues(cache.values[i]);
+				elements[i].min = cache.mins[i];
+				elements[i].max = cache.maxs[i];
+				elements[i].average = cache.averages[i];
+				elements[i].variance = cache.variances[i];
+				elements[i].SetActive(true);
+			}
+
+			currentParsedStep = step;
+			ApplyLoadedData();
+		}
+
+		private static bool ValidateStepValues(int step, float[][] values, DataElement[] elements)
+		{
+			if (values == null || values.Length != elements.Length || elements.Length == 0)
+			{
+				Debug.LogError($"[ReadV5] Step {step} does not contain all required components.");
+				return false;
+			}
+
+			for (int i = 0; i < elements.Length; i++)
+			{
+				int[] dims = elements[i]?.dims;
+				if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
 				{
-					df.elements[i].values = cache.values[i];
-					df.elements[i].min = cache.mins[i];
-					df.elements[i].max = cache.maxs[i];
-					df.elements[i].average = cache.averages[i];
-					df.elements[i].variance = cache.variances[i];
-					df.elements[i].SetActive(true);
+					Debug.LogError($"[ReadV5] Step {step}, component {i}: invalid grid dimensions.");
+					return false;
+				}
+
+				long planeSize = (long)dims[0] * dims[1];
+				if (planeSize > int.MaxValue / dims[2] ||
+				    values[i] == null || values[i].Length != planeSize * dims[2])
+				{
+					Debug.LogError($"[ReadV5] Step {step}, component {i}: values are missing or do not match the grid dimensions.");
+					return false;
 				}
 			}
 
-			ApplyLoadedData();
+			return true;
 		}
 
 		/// <summary>
 		/// Builds a memory cache for a specific timestep using the optimized parallel routine.
 		/// </summary>
-		private IEnumerator BuildCacheForStepAsync(int step)
+		private IEnumerator BuildCacheForStepAsync(int step, Action<StepCache> onComplete = null)
 		{
-			int totalGridSize = meta.dims[0] * meta.dims[1] * meta.dims[2];
+			StepCache[] caches = stepCaches;
+			DataElement[] elements = df.elements;
+			int totalGridSize = checked(meta.dims[0] * meta.dims[1] * meta.dims[2]);
 
 			List<LogicalFieldDef> allFields = new List<LogicalFieldDef>();
 			allFields.AddRange(meta.scalars.Values);
@@ -410,13 +452,19 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 
-			float[][] parsedValues = new float[df.elements.Length][];
+			float[][] parsedValues = new float[elements.Length][];
+			var statsElements = new DataElement[elements.Length];
+			for (int i = 0; i < elements.Length; i++)
+			{
+				// The shared decoder writes statistics in place. Stage them away from the published elements.
+				statsElements[i] = elements[i].Clone();
+			}
 
 			// Delegate the heavy lifting to the shared parallel routine in ReadModuleTemplate
 			yield return StartCoroutine(FetchParseAndCalcStatsParallelRoutine(
 				absolutePaths,
 				totalGridSize,
-				df.elements,
+				statsElements,
 				parsedValues,
 				precision,
 				byteswap,
@@ -425,34 +473,33 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				useWebRequest
 			));
 
+			if (stepCaches != caches || df.elements != elements || !ValidateStepValues(step, parsedValues, elements))
+				yield break;
+
 			StepCache newCache = new StepCache
 			{
-				values    = new float[df.elements.Length][],
-				mins      = new float[df.elements.Length],
-				maxs      = new float[df.elements.Length],
-				averages  = new float[df.elements.Length],
-				variances = new float[df.elements.Length]
+				values    = parsedValues,
+				mins      = new float[elements.Length],
+				maxs      = new float[elements.Length],
+				averages  = new float[elements.Length],
+				variances = new float[elements.Length]
 			};
 
-			bool cacheIsValid = false;
-
-			for (int i = 0; i < df.elements.Length; i++)
+			for (int i = 0; i < elements.Length; i++)
 			{
-				if (parsedValues[i] != null)
-				{
-					newCache.values[i]    = parsedValues[i];
-					newCache.mins[i]      = df.elements[i].min;
-					newCache.maxs[i]      = df.elements[i].max;
-					newCache.averages[i]  = df.elements[i].average;
-					newCache.variances[i] = df.elements[i].variance;
-					cacheIsValid = true;
-				}
+				newCache.mins[i]      = statsElements[i].min;
+				newCache.maxs[i]      = statsElements[i].max;
+				newCache.averages[i]  = statsElements[i].average;
+				newCache.variances[i] = statsElements[i].variance;
 			}
 
-			if (cacheIsValid && enableMemoryCache)
+			if (enableMemoryCache)
 			{
-				stepCaches[step] = newCache;
+				if (caches[step] == null) caches[step] = newCache;
+				newCache = caches[step];
 			}
+
+			onComplete?.Invoke(newCache);
 		}
 
 		protected override void ApplyLoadedData()
