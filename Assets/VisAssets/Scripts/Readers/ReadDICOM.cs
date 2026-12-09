@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,6 +44,11 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		public float PixelSpacingY { get; private set; } = 1.0f;
 		public float SliceThickness { get; private set; } = 1.0f;
 		public int InstanceNumber { get; private set; } = 0;
+		internal bool HasInstanceNumber { get; private set; }
+		internal long PixelDataOffset { get; private set; }
+		internal long PixelDataLength { get; private set; }
+		internal int? BitsStored { get; private set; }
+		internal int? HighBit { get; private set; }
 
 		private Encoding currentEncoding;
 		private int samplesPerPixel = 1;
@@ -52,7 +58,29 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		public bool Parse(byte[] rawBytes, string defaultEncodingName = "shift_jis")
 		{
-			if (rawBytes == null || rawBytes.Length < 132) return false;
+			ImageData3D = null;
+			if (rawBytes == null) return false;
+
+			using (var stream = new MemoryStream(rawBytes, false))
+			{
+				if (!ParseHeader(stream, defaultEncodingName)) return false;
+				using (var reader = OpenPixelReader(stream))
+				{
+					ImageData3D = new float[Width, Height, Depth];
+					for (int y = 0; y < Height; y++)
+					{
+						for (int x = 0; x < Width; x++) ImageData3D[x, y, 0] = ReadPixel(reader);
+					}
+				}
+			}
+			return true;
+		}
+
+		internal bool ParseHeader(Stream stream, string defaultEncodingName)
+		{
+			if (stream.Length < 132) return false;
+			HasInstanceNumber = false;
+			InstanceNumber = 0;
 
 			try
 			{
@@ -63,9 +91,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				currentEncoding = Encoding.UTF8;
 			}
 
-			using (MemoryStream ms = new MemoryStream(rawBytes))
-			using (BinaryReader reader = new BinaryReader(ms))
+			using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
 			{
+				Stream ms = stream;
 				ms.Seek(128, SeekOrigin.Begin);
 				if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "DICM") return false;
 
@@ -78,6 +106,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					long length = 0;
 					long currentPos = ms.Position;
 					string vrObj = Encoding.ASCII.GetString(reader.ReadBytes(2));
+					if (vrObj.Length != 2) throw new EndOfStreamException("Incomplete DICOM tag header.");
 					
 					if (char.IsUpper(vrObj[0]) && char.IsUpper(vrObj[1]))
 					{
@@ -96,6 +125,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						ms.Position = currentPos;
 						length = reader.ReadUInt32();
 					}
+					if (length > ms.Length - ms.Position) throw new InvalidDataException($"Invalid length for DICOM tag {tagName}.");
 
 					if (group == 0x0002 && element == 0x0000) 
 					{
@@ -140,6 +170,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						if (int.TryParse(instStr, out int inst))
 						{
 							InstanceNumber = inst;
+							HasInstanceNumber = true;
 						}
 					}
 					else if (group == 0x0028 && element == 0x0008)
@@ -189,11 +220,20 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					{
 						PixelRepresentation = ReadAsInt(reader, length);
 					}
+					else if (group == 0x0028 && (element == 0x0101 || element == 0x0102))
+					{
+						int value = ReadAsInt(reader, length);
+						if (element == 0x0101) BitsStored = value;
+						else HighBit = value;
+						MetaData[tagName] = value.ToString();
+					}
 					else if (group == 0x7FE0 && element == 0x0010)
 					{
 						MetaData[tagName] = $"[Pixel Data] {Width}x{Height}x{Depth}";
-						ExtractImageData(reader, length);
-						break;
+						ValidatePixelFormat(length);
+						PixelDataOffset = ms.Position;
+						PixelDataLength = length;
+						return true;
 					}
 					else
 					{
@@ -213,7 +253,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 				}
 			}
-			return ImageData3D != null;
+			return false;
 		}
 
 		/// <summary>
@@ -331,10 +371,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			return 0;
 		}
 
-		/// <summary>
-		/// Extracts the raw pixel data from the DICOM binary stream into a 3D float array.
-		/// </summary>
-		private void ExtractImageData(BinaryReader reader, long length)
+		private void ValidatePixelFormat(long length)
 		{
 			if (Width <= 0 || Height <= 0)
 				throw new InvalidDataException("DICOM image dimensions must be positive.");
@@ -347,39 +384,42 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			    (PixelRepresentation != 0 && PixelRepresentation != 1) || (BitsAllocated == 8 && PixelRepresentation != 0))
 				throw new InvalidDataException("Unsupported DICOM pixel format. Expected unsigned 8-bit or signed/unsigned 16-bit samples.");
 
+			if (BitsStored <= 0 || BitsStored > BitsAllocated || HighBit < 0 || HighBit >= BitsAllocated ||
+			    (BitsStored.HasValue && HighBit.HasValue && HighBit != BitsStored - 1))
+				throw new InvalidDataException("Invalid DICOM Bits Stored or High Bit.");
+
 			long pixelCount = checked((long)Width * Height);
 			long pixelBytes = checked(pixelCount * (BitsAllocated / 8));
 			long paddedBytes = pixelBytes + (pixelBytes & 1L);
-			if (pixelCount > int.MaxValue || length != paddedBytes || length > reader.BaseStream.Length - reader.BaseStream.Position)
+			if (pixelCount > int.MaxValue || length != paddedBytes)
 				throw new InvalidDataException("DICOM Pixel Data length does not match the declared image dimensions and format.");
+		}
 
-			ImageData3D = new float[Width, Height, Depth];
+		private BinaryReader OpenPixelReader(Stream stream)
+		{
+			if (PixelDataLength <= 0 || PixelDataOffset > stream.Length || PixelDataLength > stream.Length - PixelDataOffset)
+				throw new InvalidDataException("DICOM Pixel Data is incomplete.");
 
-			for (int z = 0; z < Depth; z++)
+			stream.Position = PixelDataOffset;
+			return new BinaryReader(stream, Encoding.UTF8, true);
+		}
+
+		private float ReadPixel(BinaryReader reader)
+		{
+			if (BitsAllocated == 8) return reader.ReadByte();
+			if (PixelRepresentation == 1) return reader.ReadInt16();
+			return reader.ReadUInt16();
+		}
+
+		internal void DecodeSlice(Stream stream, float[] destination, int offset)
+		{
+			using (var reader = OpenPixelReader(stream))
 			{
-				for (int y = 0; y < Height; y++)
+				// The file is read forward, with each row written into its Y-flipped output position.
+				for (int y = Height - 1; y >= 0; y--)
 				{
-					for (int x = 0; x < Width; x++)
-					{
-						if (BitsAllocated == 16)
-						{
-							if (PixelRepresentation == 1)
-							{
-								ImageData3D[x, y, z] = reader.ReadInt16();
-							}
-							else
-							{
-								ImageData3D[x, y, z] = reader.ReadUInt16();
-							}
-						}
-						else
-						{
-							if (BitsAllocated == 8)
-							{
-								ImageData3D[x, y, z] = reader.ReadByte();
-							}
-						}
-					}
+					int row = offset + y * Width;
+					for (int x = 0; x < Width; x++) destination[row + x] = ReadPixel(reader);
 				}
 			}
 		}
@@ -441,6 +481,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		{
 			public string path;
 			public DicomData data;
+			public long fileLength;
+			public DateTime lastWriteTime;
+			public byte[] contentHash;
 		}
 
 		protected override bool NotifyOnDataCommitOnly => true;
@@ -498,7 +541,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		}
 
 		/// <summary>
-		/// Coroutine that orchestrates the directory scanning, parallel DICOM parsing, and volume construction.
+		/// Reads and sorts headers before decoding one slice at a time into the candidate volume.
 		/// </summary>
 		private IEnumerator LoadFolderRoutine(string source, int version)
 		{
@@ -532,7 +575,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			if (useWebRequest)
 			{
-				// Sequentially download and parse files via WebRequest for web and mobile architectures
+				// The existing fetch API returns a whole file. Keep only the header and fingerprint.
 				for (int i = 0; i < files.Count; i++)
 				{
 					string file = files[i];
@@ -543,7 +586,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 					try
 					{
-						slices[i] = DecodeSlice(file, rawBytes, encoding);
+						if (rawBytes == null) throw new InvalidDataException("Missing DICOM data.");
+						using (var stream = new MemoryStream(rawBytes, false))
+						using (var hash = SHA256.Create())
+						{
+							slices[i] = ReadHeader(file, stream, encoding);
+							slices[i].contentHash = hash.ComputeHash(rawBytes);
+						}
 					}
 					catch (Exception ex)
 					{
@@ -554,27 +603,32 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 			else
 			{
-				// Keep the existing desktop parallel load and retain one result per input file.
+				// Seekable desktop files only need to be read up to the start of Pixel Data.
 				Task loadTask = Task.Run(() =>
 				{
-					Parallel.For(0, files.Count, (i, state) =>
+					for (int i = 0; i < files.Count; i++)
 					{
 						if (version != Volatile.Read(ref requestVersion))
 						{
-							state.Stop();
 							return;
 						}
 
 						string file = files[i];
 						try
 						{
-							slices[i] = DecodeSlice(file, File.ReadAllBytes(file), encoding);
+							DateTime stamp = File.GetLastWriteTimeUtc(file);
+							using (var stream = File.OpenRead(file))
+							{
+								slices[i] = ReadHeader(file, stream, encoding);
+								slices[i].lastWriteTime = stamp;
+								ValidateFileStamp(slices[i], stream);
+							}
 						}
 						catch (Exception ex)
 						{
 							throw new InvalidDataException($"Failed to load file ({file}): {ex.Message}", ex);
 						}
-					});
+					}
 				});
 
 				yield return new WaitUntil(() => loadTask.IsCompleted);
@@ -587,8 +641,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 
-			DataElement[] candidate;
-			List<DicomMetaEntry> metadata;
+			float[] volumeValues;
+			int sliceSize;
 			string series;
 			string[] sliceIdentifiers;
 			try
@@ -599,7 +653,73 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					return order != 0 ? order : StringComparer.Ordinal.Compare(a.path, b.path);
 				});
 				ValidateSlices(slices, out series, out sliceIdentifiers);
-				candidate = new[] { CreateCandidate(slices, hasUndef, undefValue) };
+				sliceSize = checked(slices[0].data.Width * slices[0].data.Height);
+				volumeValues = new float[checked(sliceSize * slices.Length)];
+			}
+			catch (Exception ex)
+			{
+				Debug.LogError($"[ReadDICOM] Failed to prepare volume: {ex.Message}");
+				yield break;
+			}
+
+			if (useWebRequest)
+			{
+				for (int z = 0; z < slices.Length; z++)
+				{
+					var slice = slices[z];
+					byte[] rawBytes = null;
+					yield return StartCoroutine(FetchBinaryRoutine(slice.path, data => rawBytes = data));
+					if (!IsCurrentRequest(source, version)) yield break;
+
+					try
+					{
+						using (var hash = SHA256.Create())
+						{
+							if (rawBytes == null || rawBytes.LongLength != slice.fileLength ||
+							    !hash.ComputeHash(rawBytes).SequenceEqual(slice.contentHash))
+								throw new InvalidDataException("DICOM file changed between header and pixel reads.");
+						}
+						using (var stream = new MemoryStream(rawBytes, false))
+							slice.data.DecodeSlice(stream, volumeValues, z * sliceSize);
+					}
+					catch (Exception ex)
+					{
+						Debug.LogError($"[ReadDICOM] Failed to decode ({slice.path}): {ex.Message}");
+						yield break;
+					}
+				}
+			}
+			else
+			{
+				Task decodeTask = Task.Run(() =>
+				{
+					for (int z = 0; z < slices.Length; z++)
+					{
+						if (version != Volatile.Read(ref requestVersion)) return;
+
+						var slice = slices[z];
+						using (var stream = File.OpenRead(slice.path))
+						{
+							ValidateFileStamp(slice, stream);
+							slice.data.DecodeSlice(stream, volumeValues, z * sliceSize);
+							ValidateFileStamp(slice, stream);
+						}
+					}
+				});
+				yield return new WaitUntil(() => decodeTask.IsCompleted);
+				if (!IsCurrentRequest(source, version) || decodeTask.IsCanceled) yield break;
+				if (decodeTask.IsFaulted)
+				{
+					Debug.LogError($"[ReadDICOM] Failed to decode volume: {decodeTask.Exception.GetBaseException().Message}");
+					yield break;
+				}
+			}
+
+			DataElement[] candidate;
+			List<DicomMetaEntry> metadata;
+			try
+			{
+				candidate = new[] { CreateCandidate(slices, volumeValues, hasUndef, undefValue) };
 				metadata = slices[0].data.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
 			}
 			catch (Exception ex)
@@ -608,7 +728,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				yield break;
 			}
 
-			Array.Clear(slices, 0, slices.Length);
 			bool statsSucceeded = false;
 			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
 			if (!statsSucceeded || !IsCurrentRequest(source, version)) yield break;
@@ -616,11 +735,18 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis);
 		}
 
-		private static LoadedSlice DecodeSlice(string path, byte[] bytes, string encoding)
+		private static LoadedSlice ReadHeader(string path, Stream stream, string encoding)
 		{
 			var data = new DicomData();
-			if (!data.Parse(bytes, encoding)) throw new InvalidDataException("Missing or invalid DICOM image data.");
-			return new LoadedSlice { path = path, data = data };
+			long length = stream.Length;
+			if (!data.ParseHeader(stream, encoding)) throw new InvalidDataException("Missing or invalid DICOM image data.");
+			return new LoadedSlice { path = path, data = data, fileLength = length };
+		}
+
+		private static void ValidateFileStamp(LoadedSlice slice, Stream stream)
+		{
+			if (stream.Length != slice.fileLength || File.GetLastWriteTimeUtc(slice.path) != slice.lastWriteTime)
+				throw new InvalidDataException($"DICOM file changed during loading ({slice.path}).");
 		}
 
 		private static void ValidateSlices(LoadedSlice[] slices, out string series, out string[] identifiers)
@@ -632,12 +758,16 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			for (int i = 0; i < slices.Length; i++)
 			{
 				var slice = slices[i].data;
-				var pixels = slice.ImageData3D;
-				if (slice.Width != first.Width || slice.Height != first.Height || pixels == null ||
-				    pixels.GetLength(0) != slice.Width || pixels.GetLength(1) != slice.Height || pixels.GetLength(2) != 1)
+				if (slices.Length > 1 && !slice.HasInstanceNumber)
+					throw new InvalidDataException($"Missing or invalid Instance Number in {slices[i].path}.");
+				if (i > 0 && slice.InstanceNumber == slices[i - 1].data.InstanceNumber)
+					throw new InvalidDataException($"Duplicate Instance Number {slice.InstanceNumber} in {slices[i].path}.");
+
+				if (slice.Width != first.Width || slice.Height != first.Height || slice.Depth != first.Depth)
 					throw new InvalidDataException($"Inconsistent slice dimensions in {slices[i].path}.");
 
-				if (slice.BitsAllocated != first.BitsAllocated || slice.PixelRepresentation != first.PixelRepresentation)
+				if (slice.BitsAllocated != first.BitsAllocated || slice.PixelRepresentation != first.PixelRepresentation ||
+				    slice.BitsStored != first.BitsStored || slice.HighBit != first.HighBit)
 					throw new InvalidDataException($"Inconsistent pixel format in {slices[i].path}.");
 
 				if (slice.MetaData.TryGetValue("0020,000E", out string seriesUid) && !string.IsNullOrEmpty(seriesUid))
@@ -660,7 +790,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 		}
 
-		private static DataElement CreateCandidate(LoadedSlice[] slices, bool hasUndef, float undefValue)
+		private static DataElement CreateCandidate(LoadedSlice[] slices, float[] volumeValues, bool hasUndef, float undefValue)
 		{
 			var first = slices[0].data;
 			int width  = first.Width;
@@ -672,24 +802,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			float spacingZ = first.SliceThickness > 0 ? first.SliceThickness : 1.0f;
 			if (float.IsInfinity(width * spacingX) || float.IsInfinity(height * spacingY) || float.IsInfinity(depth * spacingZ))
 				throw new InvalidDataException("DICOM grid extent is not finite.");
-
-			int pointCount = checked((int)((long)width * height * depth));
-			float[] volumeValues = new float[pointCount];
-			int index = 0;
-
-			for (int z = 0; z < depth; z++)
-			{
-				var sliceData = slices[z].data;
-
-				for (int y = height - 1; y >= 0; y--)
-				{
-					for (int x = 0; x < width; x++)
-					{
-						volumeValues[index] = sliceData.ImageData3D[x, y, 0];
-						index++;
-					}
-				}
-			}
 
 			List<float>[] coords = new List<float>[4];
 
@@ -718,7 +830,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			element.SetFieldType(FieldType.RECTILINEAR);
 			element.SetCoords(coords);
 			if (hasUndef) element.SetUndef(undefValue);
-			element.SetValues(volumeValues);
+			element.AdoptValues(volumeValues);
 			element.SetVarName("CT_Density");
 			return element;
 		}
