@@ -612,19 +612,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				coords[2].Add(k * spacingZ);
 			}
 
-			for (int k = 0; k < depth; k++)
-			{
-				for (int j = 0; j < height; j++)
-				{
-					for (int i = 0; i < width; i++)
-					{
-						coords[3].Add(coords[0][i]);
-						coords[3].Add(coords[1][j]);
-						coords[3].Add(coords[2][k]);
-					}
-				}
-			}
-
 			for (int i = 0; i < vlen; i++)
 			{
 				df.elements[i].SetDims(dims);
