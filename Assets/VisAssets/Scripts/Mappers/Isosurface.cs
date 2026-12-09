@@ -72,7 +72,20 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 			GUILayout.Space(5f);
 
-			EditorGUILayout.LabelField("Triangles : " + (triCount.intValue).ToString());
+			if (EditorApplication.isPlaying && useGPU.boolValue)
+			{
+				EditorGUILayout.LabelField("Generated Triangles", isosurface.GeneratedGpuTriangleCount.ToString());
+				EditorGUILayout.LabelField("Drawable Triangles", isosurface.DrawableGpuTriangleCount.ToString());
+				EditorGUILayout.LabelField("GPU Triangle Capacity", isosurface.GpuTriangleCapacity.ToString());
+				if (isosurface.GpuOutputCapacityExceeded)
+				{
+					EditorGUILayout.HelpBox("GPU output capacity exceeded. The displayed surface is incomplete.", MessageType.Warning);
+				}
+			}
+			else
+			{
+				EditorGUILayout.LabelField("Triangles : " + (triCount.intValue).ToString());
+			}
 
 			GUILayout.Space(5f);
 
@@ -227,10 +240,20 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		ComputeBuffer  counterCheckBuffer;
 
 #if UNITY_ANDROID
-		int maximumVertexNum = 65536 * 15;
+		private const int InitialGpuTriangleCapacity = 65536 * 5;
 #else
-		int maximumVertexNum = 65536 * 63;
+		private const int InitialGpuTriangleCapacity = 65536 * 21;
 #endif
+		// The policy limit can be raised independently of the initial allocation.
+		private const int MaxAllowedGpuTriangleCapacity = InitialGpuTriangleCapacity;
+		private const int GpuVertexStride = sizeof(float) * 10;
+		private const int GpuIndexStride = sizeof(uint);
+
+		private int gpuOutputVertexCapacity;
+		internal int GpuTriangleCapacity => gpuOutputVertexCapacity / 3;
+		internal uint GeneratedGpuTriangleCount { get; private set; }
+		internal int DrawableGpuTriangleCount { get; private set; }
+		internal bool GpuOutputCapacityExceeded => GeneratedGpuTriangleCount > (uint)GpuTriangleCapacity;
 
 		int[]   packedTables;
 		int     currentVolumeSize = -1;
@@ -257,7 +280,9 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			if (tablesBuffer != null) return;
 
 			dims     = new int[3];
-			mesh     = new Mesh();
+			mesh     = useGPU
+				? CreateGpuOutputMesh(InitialGpuTriangleCapacity, out vertexBuffer, out gpuOutputVertexCapacity)
+				: new Mesh();
 			triCount = 0;
 
 			if (dummyFloatBuffer == null)
@@ -286,30 +311,71 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				counterBuffer = new ComputeBuffer(1, sizeof(uint), ComputeBufferType.Counter);
 				counterCheckBuffer = new ComputeBuffer(1, sizeof(uint), ComputeBufferType.IndirectArguments);
 				counterBuffer.SetCounterValue(0);
-				shader.SetInt("maximumVertexNum", maximumVertexNum);
+			}
 
-				mesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+			UpdateMaterialShader();
+		}
+
+		private static int ValidateGpuOutputCapacity(long triangleCapacity, long maxGraphicsBufferSize)
+		{
+			if (triangleCapacity <= 0 || triangleCapacity > MaxAllowedGpuTriangleCapacity)
+				throw new ArgumentOutOfRangeException(nameof(triangleCapacity), "GPU triangle capacity is outside the platform limit.");
+
+			long vertexCount = checked(triangleCapacity * 3L);
+			long indexCount = vertexCount;
+			long vertexBytes = checked(vertexCount * GpuVertexStride);
+			long indexBytes = checked(indexCount * GpuIndexStride);
+
+			if (vertexCount > int.MaxValue || indexCount > int.MaxValue || vertexBytes > (long)uint.MaxValue + 1)
+				throw new OverflowException("GPU mesh capacity exceeds the mesh index count or shader byte address range.");
+
+			// This device limit applies to each buffer independently.
+			if (vertexBytes > maxGraphicsBufferSize || indexBytes > maxGraphicsBufferSize)
+				throw new InvalidOperationException("GPU mesh capacity exceeds the device limit for a single graphics buffer.");
+
+			return (int)vertexCount;
+		}
+
+		private static Mesh CreateGpuOutputMesh(long triangleCapacity, out GraphicsBuffer vertexBuffer, out int vertexCapacity)
+		{
+			int vertexCount = ValidateGpuOutputCapacity(triangleCapacity, SystemInfo.maxGraphicsBufferSize);
+			var outputMesh = new Mesh();
+
+			try
+			{
+				outputMesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
 				var vp = new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3);
 				var vn = new VertexAttributeDescriptor(VertexAttribute.Normal,   VertexAttributeFormat.Float32, 3);
 				var vc = new VertexAttributeDescriptor(VertexAttribute.Color,    VertexAttributeFormat.Float32, 4);
 
-				mesh.SetVertexBufferParams(maximumVertexNum, vp, vn, vc);
-				mesh.SetIndexBufferParams(maximumVertexNum, IndexFormat.UInt32);
-				mesh.subMeshCount = 1;
-				indices = new int[maximumVertexNum];
+				outputMesh.SetVertexBufferParams(vertexCount, vp, vn, vc);
+				outputMesh.SetIndexBufferParams(vertexCount, IndexFormat.UInt32);
+				outputMesh.subMeshCount = 1;
+				var outputIndices = new int[vertexCount];
 
-				for (int i = 0; i < maximumVertexNum; i++)
+				for (int i = 0; i < outputIndices.Length; i++)
 				{
-					indices[i] = i;
+					outputIndices[i] = i;
 				}
 
-				mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-				mesh.SetIndices(indices, MeshTopology.Triangles, 0);
-				mesh.SetSubMesh(0, new SubMeshDescriptor(0, 0, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
-				vertexBuffer = mesh.GetVertexBuffer(0);
-			}
+				outputMesh.SetIndices(outputIndices, MeshTopology.Triangles, 0);
+				outputMesh.SetSubMesh(0, new SubMeshDescriptor(0, 0, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
+				GraphicsBuffer outputVertexBuffer = outputMesh.GetVertexBuffer(0);
+				if (outputVertexBuffer == null || !outputVertexBuffer.IsValid())
+				{
+					outputVertexBuffer?.Dispose();
+					throw new InvalidOperationException("Could not acquire the GPU mesh vertex buffer.");
+				}
 
-			UpdateMaterialShader();
+				vertexBuffer = outputVertexBuffer;
+				vertexCapacity = vertexCount;
+				return outputMesh;
+			}
+			catch
+			{
+				Destroy(outputMesh);
+				throw;
+			}
 		}
 
 		public override int BodyFunc()
@@ -505,7 +571,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			shader.SetFloat("_max", element.max);
 			shader.SetBool("useLegacyGPU", !vramOptimization);
 			shader.SetInts("dims", dims);
-			shader.SetInt("maximumVertexNum", maximumVertexNum);
+			shader.SetInt("maximumVertexNum", gpuOutputVertexCapacity);
 
 			counterBuffer.SetCounterValue(0);
 			shader.SetBuffer(kernel, "counter", counterBuffer);
@@ -534,22 +600,24 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			var reqCount = AsyncGPUReadback.Request(counterCheckBuffer);
 			yield return new WaitUntil(() => reqCount.done);
 
-			if (!reqCount.hasError)
+			if (!reqCount.hasError && mesh != null)
 			{
-				uint generatedTriangleCount = reqCount.GetData<uint>()[0];
-				triCount = (int)Math.Min(generatedTriangleCount, (uint)int.MaxValue);
-
-				int drawableTriangleCount = (int)Math.Min(generatedTriangleCount, (uint)(maximumVertexNum / 3));
-				int indexCount = drawableTriangleCount * 3;
-
-				if (mesh != null)
-				{
-					mesh.SetSubMesh(0, new SubMeshDescriptor(0, indexCount, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
-				}
+				ApplyGpuOutputCount(reqCount.GetData<uint>()[0]);
 			}
 
 			isCalculating = false;
 			if (needsRecalculation) Calc();
+		}
+
+		private void ApplyGpuOutputCount(uint generatedTriangleCount)
+		{
+			int drawableTriangleCount = (int)Math.Min(generatedTriangleCount, (uint)GpuTriangleCapacity);
+			int indexCount = checked(drawableTriangleCount * 3);
+			mesh.SetSubMesh(0, new SubMeshDescriptor(0, indexCount, MeshTopology.Triangles), MeshUpdateFlags.DontRecalculateBounds);
+
+			GeneratedGpuTriangleCount = generatedTriangleCount;
+			DrawableGpuTriangleCount = drawableTriangleCount;
+			triCount = (int)Math.Min(generatedTriangleCount, (uint)int.MaxValue);
 		}
 
 		private int GetTriangleNum(int i) { return packedTables[i]; }
