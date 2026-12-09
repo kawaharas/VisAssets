@@ -160,12 +160,58 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 		public override int BodyFunc()
 		{
-			if (activeElements.Count > 0)
+			var sourceField = pdf;
+			var sourceElements = sourceField?.elements;
+			if (sourceElements == null || sourceElements.Length == 0) return 0;
+
+			DataElement[] output;
+			try
 			{
-				for (int i = 0; i < activeElements.Count; i++)
+				for (int i = 0; i < sourceElements.Length; i++)
 				{
-					ProcessElement(activeElements[i]);
+					var source = sourceElements[i];
+					if (source == null) throw new ArgumentException($"Element {i} is missing.");
+					if (source.isActive && IsSupportedGrid(source.fieldType)) ValidateInput(source, i);
 				}
+
+				output = new DataElement[sourceElements.Length];
+				for (int i = 0; i < sourceElements.Length; i++)
+				{
+					var source = sourceElements[i];
+					if (source.isActive && IsSupportedGrid(source.fieldType))
+					{
+						output[i] = ProcessElement(source);
+					}
+					else
+					{
+						if (source.isActive)
+							Debug.LogWarning($"[Downsize] Skipped downsizing for Element {i} due to unsupported FieldType ({source.fieldType}).");
+
+						var inactive = source.Clone();
+						inactive.SetActive(false);
+						if (inactive.values == null) inactive.ClearValues();
+						output[i] = inactive;
+					}
+				}
+
+				activeElements.Capacity = Math.Max(activeElements.Capacity, output.Length);
+			}
+			catch (Exception ex)
+			{
+				Debug.LogError($"[Downsize] {ex.Message}");
+				return 0;
+			}
+
+			df.elements = output;
+			df.coordinateSystem = sourceField.coordinateSystem;
+			df.upAxis = sourceField.upAxis;
+			df.scale = sourceField.scale;
+			df.offset = sourceField.offset;
+
+			activeElements.Clear();
+			for (int i = 0; i < output.Length; i++)
+			{
+				if (output[i].isActive) activeElements.Add(i);
 			}
 
 			return 1;
@@ -173,25 +219,12 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 		public override void ReSetParameters()
 		{
-			df.DisposeElements();
-			df.CreateElements(pdf.elements.Length);
-
-			for (int i = 0; i < pdf.elements.Length; i++)
+			var elements = pdf?.elements;
+			int[] dims = elements != null && elements.Length > 0 ? elements[0]?.dims : null;
+			if (dims != null && dims.Length == 3 && dims[0] > 0 && dims[1] > 0 && dims[2] > 0)
 			{
-				df.elements[i] = pdf.elements[i].Clone();
+				maxDataDims = new Vector3Int(dims[0], dims[1], dims[2]);
 			}
-			df.coordinateSystem = pdf.coordinateSystem;
-			df.upAxis = pdf.upAxis;
-			df.scale = pdf.scale;
-			df.offset = pdf.offset;
-
-			// ★追加：新しいデータを受け取った時だけ最大サイズを更新して記憶する
-			if (pdf.elements.Length > 0 && pdf.elements[0].dims != null && pdf.elements[0].dims.Length >= 3)
-			{
-				maxDataDims = new Vector3Int(pdf.elements[0].dims[0], pdf.elements[0].dims[1], pdf.elements[0].dims[2]);
-			}
-
-			CheckActiveElements();
 		}
 
 		public override void SetParameters()
@@ -202,8 +235,8 @@ namespace VisAssets.SciVis.Structured.Downsize
 		{
 			if (UIPanel == null || pdf == null || pdf.elements == null || pdf.elements.Length == 0) return;
 
-			int[] oDims = pdf.elements[0].dims;
-			if (oDims == null || oDims.Length < 3) return;
+			int[] oDims = pdf.elements[0]?.dims;
+			if (oDims == null || oDims.Length != 3 || oDims[0] <= 0 || oDims[1] <= 0 || oDims[2] <= 0) return;
 
 			string[] axes = { "X", "Y", "Z" };
 			int[] limits = { oDims[0], oDims[1], oDims[2] };
@@ -259,35 +292,53 @@ namespace VisAssets.SciVis.Structured.Downsize
 			}
 		}
 
-		/// <summary>
-		/// Evaluates and caches which data elements are currently active and need processing.
-		/// </summary>
-		private void CheckActiveElements()
+		private static bool IsSupportedGrid(FieldType fieldType)
 		{
-			activeElements.Clear();
+			return fieldType == FieldType.UNIFORM || fieldType == FieldType.RECTILINEAR || fieldType == FieldType.IRREGULAR;
+		}
 
-			for (int i = 0; i < pdf.elements.Length; i++)
+		private static void ValidateInput(DataElement source, int index)
+		{
+			int[] dims = source.dims;
+			if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
+				throw new ArgumentException($"Element {index} requires three positive grid dimensions.");
+
+			long pointCount = checked((long)dims[0] * dims[1] * dims[2]);
+			if (pointCount > int.MaxValue || !source.HasValues || source.ValueCount != pointCount)
+				throw new ArgumentException($"Element {index} has {source.ValueCount} values for {pointCount} grid points.");
+
+			var coords = source.coords;
+			if (source.fieldType == FieldType.IRREGULAR)
 			{
-				if (pdf.elements[i].isActive)
+				if (coords == null || coords.Length < 4 || coords[3] == null || coords[3].Length != 3L * pointCount)
+					throw new ArgumentException($"Element {index} has an invalid XYZ coordinate array.");
+			}
+			else
+			{
+				if (coords == null || coords.Length < 3)
+					throw new ArgumentException($"Element {index} is missing axis coordinates.");
+
+				for (int axis = 0; axis < 3; axis++)
 				{
-					df.elements[i].isActive = true;
-					activeElements.Add(i);
-				}
-				else
-				{
-					df.elements[i].isActive = false;
+					if (coords[axis] == null || coords[axis].Length != dims[axis])
+						throw new ArgumentException($"Element {index} has an invalid coordinate array for axis {axis}.");
 				}
 			}
+		}
+
+		private static float ReadValue(DataElement source, float[] values, int index)
+		{
+			return values != null ? values[index] : source.GetValue(index);
 		}
 
 		/// <summary>
 		/// Core logic for downsizing a single data element using trilinear interpolation.
 		/// Handles both rectilinear and irregular grids.
 		/// </summary>
-		private void ProcessElement(int index)
+		private DataElement ProcessElement(DataElement src)
 		{
-			DataElement src = pdf.elements[index];
-			DataElement dst = df.elements[index];
+			DataElement dst = src.Clone();
+			dst.SetActive(false);
 
 			int[] oDims = src.dims;
 			int[] nDims = new int[3];
@@ -303,17 +354,21 @@ namespace VisAssets.SciVis.Structured.Downsize
 			nDims[2] = Mathf.Clamp(capZ, 1, oDims[2]);
 
 			int pointCount = checked(nDims[0] * nDims[1] * nDims[2]);
-			// SetCoords still expands axis coordinates, so check the XYZ size for every output.
-			int xyzCount = checked(pointCount * 3);
+			int xyzCount = src.fieldType == FieldType.IRREGULAR ? checked(pointCount * 3) : 0;
 			dst.SetDims(nDims[0], nDims[1], nDims[2]);
 
 			List<float>[] icoords = new List<float>[4];
 			icoords[0] = new List<float>(nDims[0]);
 			icoords[1] = new List<float>(nDims[1]);
 			icoords[2] = new List<float>(nDims[2]);
-			icoords[3] = new List<float>(src.fieldType == FieldType.IRREGULAR ? xyzCount : 0);
+			icoords[3] = new List<float>(xyzCount);
 
-			List<float> newValues = new List<float>(pointCount);
+			float[] newValues = new float[pointCount];
+			float[] sourceValues = src.values;
+			int outputIndex = 0;
+			int sx = oDims[0];
+			// The validated point count bounds every X-fast input index and row/plane offset.
+			int planeStride = sx * oDims[1];
 
 			// ==========================================================
 			// Branch 1: Rectilinear or Uniform Grid (Interpolation in physical space)
@@ -336,7 +391,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 				for (int n = 0; n < 3; n++)
 				{
 					idx[n] = new int[nDims[n]];
-					float[] coord = src.coords[n].ToArray();
+					float[] coord = src.coords[n];
 					bool ascending = coord.First() < coord.Last();
 
 					for (int j = 0; j < nDims[n]; j++)
@@ -374,17 +429,14 @@ namespace VisAssets.SciVis.Structured.Downsize
 							float z0 = src.coords[2][za];
 							float z1 = src.coords[2][zb];
 
-							int sx = oDims[0];
-							int sy = oDims[1];
-
-							float v0 = src.values[(za * sx * sy) + (ya * sx) + xa];
-							float v1 = src.values[(za * sx * sy) + (ya * sx) + xb];
-							float v2 = src.values[(zb * sx * sy) + (ya * sx) + xa];
-							float v3 = src.values[(zb * sx * sy) + (ya * sx) + xb];
-							float v4 = src.values[(za * sx * sy) + (yb * sx) + xa];
-							float v5 = src.values[(za * sx * sy) + (yb * sx) + xb];
-							float v6 = src.values[(zb * sx * sy) + (yb * sx) + xa];
-							float v7 = src.values[(zb * sx * sy) + (yb * sx) + xb];
+							float v0 = ReadValue(src, sourceValues, (za * planeStride) + (ya * sx) + xa);
+							float v1 = ReadValue(src, sourceValues, (za * planeStride) + (ya * sx) + xb);
+							float v2 = ReadValue(src, sourceValues, (zb * planeStride) + (ya * sx) + xa);
+							float v3 = ReadValue(src, sourceValues, (zb * planeStride) + (ya * sx) + xb);
+							float v4 = ReadValue(src, sourceValues, (za * planeStride) + (yb * sx) + xa);
+							float v5 = ReadValue(src, sourceValues, (za * planeStride) + (yb * sx) + xb);
+							float v6 = ReadValue(src, sourceValues, (zb * planeStride) + (yb * sx) + xa);
+							float v7 = ReadValue(src, sourceValues, (zb * planeStride) + (yb * sx) + xb);
 
 							float p = 0, q = 0, r = 0;
 
@@ -401,7 +453,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 							if (isUndef)
 							{
-								newValues.Add(undef);
+								newValues[outputIndex++] = undef;
 							}
 							else
 							{
@@ -415,7 +467,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 									v6 * (1 - p) *      q  *      r  +
 									v7 *      p  *      q  *      r;
 
-								newValues.Add(Mathf.Clamp((float)ans, src.min, src.max));
+								newValues[outputIndex++] = Mathf.Clamp((float)ans, src.min, src.max);
 							}
 						}
 					}
@@ -431,49 +483,40 @@ namespace VisAssets.SciVis.Structured.Downsize
 				float ratioY = (nDims[1] > 1) ? (float)(oDims[1] - 1) / (nDims[1] - 1) : 0;
 				float ratioZ = (nDims[2] > 1) ? (float)(oDims[2] - 1) / (nDims[2] - 1) : 0;
 
-				int sx = oDims[0];
-				int sy = oDims[1];
-
 				for (int k = 0; k < nDims[2]; k++)
 				{
 					float srcZ = k * ratioZ;
-					int za = (int)Mathf.Floor(srcZ);
-					int zb = Mathf.Min(za + 1, oDims[2] - 1);
-					float r = srcZ - za;
+					GetIrregularCell(srcZ, oDims[2], out int za, out int zb, out float r);
 
 					for (int j = 0; j < nDims[1]; j++)
 					{
 						float srcY = j * ratioY;
-						int ya = (int)Mathf.Floor(srcY);
-						int yb = Mathf.Min(ya + 1, oDims[1] - 1);
-						float q = srcY - ya;
+						GetIrregularCell(srcY, oDims[1], out int ya, out int yb, out float q);
 
 						for (int i = 0; i < nDims[0]; i++)
 						{
 							float srcX = i * ratioX;
-							int xa = (int)Mathf.Floor(srcX);
-							int xb = Mathf.Min(xa + 1, oDims[0] - 1);
-							float p = srcX - xa;
+							GetIrregularCell(srcX, oDims[0], out int xa, out int xb, out float p);
 
 							// Calculate the indices of the 8 surrounding vertices
-							int idx0 = (za * sx * sy) + (ya * sx) + xa;
-							int idx1 = (za * sx * sy) + (ya * sx) + xb;
-							int idx2 = (zb * sx * sy) + (ya * sx) + xa;
-							int idx3 = (zb * sx * sy) + (ya * sx) + xb;
-							int idx4 = (za * sx * sy) + (yb * sx) + xa;
-							int idx5 = (za * sx * sy) + (yb * sx) + xb;
-							int idx6 = (zb * sx * sy) + (yb * sx) + xa;
-							int idx7 = (zb * sx * sy) + (yb * sx) + xb;
+							int idx0 = (za * planeStride) + (ya * sx) + xa;
+							int idx1 = (za * planeStride) + (ya * sx) + xb;
+							int idx2 = (zb * planeStride) + (ya * sx) + xa;
+							int idx3 = (zb * planeStride) + (ya * sx) + xb;
+							int idx4 = (za * planeStride) + (yb * sx) + xa;
+							int idx5 = (za * planeStride) + (yb * sx) + xb;
+							int idx6 = (zb * planeStride) + (yb * sx) + xa;
+							int idx7 = (zb * planeStride) + (yb * sx) + xb;
 
 							// 1. Interpolate the scalar/vector values
-							float v0 = src.values[idx0];
-							float v1 = src.values[idx1];
-							float v2 = src.values[idx2];
-							float v3 = src.values[idx3];
-							float v4 = src.values[idx4];
-							float v5 = src.values[idx5];
-							float v6 = src.values[idx6];
-							float v7 = src.values[idx7];
+							float v0 = ReadValue(src, sourceValues, idx0);
+							float v1 = ReadValue(src, sourceValues, idx1);
+							float v2 = ReadValue(src, sourceValues, idx2);
+							float v3 = ReadValue(src, sourceValues, idx3);
+							float v4 = ReadValue(src, sourceValues, idx4);
+							float v5 = ReadValue(src, sourceValues, idx5);
+							float v6 = ReadValue(src, sourceValues, idx6);
+							float v7 = ReadValue(src, sourceValues, idx7);
 
 							bool isUndef = false;
 							float undef = src.undef;
@@ -486,7 +529,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 							if (isUndef)
 							{
-								newValues.Add(undef);
+								newValues[outputIndex++] = undef;
 							}
 							else
 							{
@@ -500,7 +543,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 									v6 * (1 - p) *      q  *      r  +
 									v7 *      p  *      q  *      r;
 
-								newValues.Add(Mathf.Clamp((float)ans, src.min, src.max));
+								newValues[outputIndex++] = Mathf.Clamp((float)ans, src.min, src.max);
 							}
 
 							// 2. Interpolate the physical 3D coordinates (coords[3]: X, Y, Z)
@@ -535,24 +578,19 @@ namespace VisAssets.SciVis.Structured.Downsize
 					}
 				}
 			}
-			// ==========================================================
-			// Exception Handling: Unsupported data types like UNDEFINED or UNSTRUCTURED
-			// ==========================================================
-			else
-			{
-				Debug.LogWarning($"[Downsize] Skipped downsizing for Element {index} due to unsupported FieldType ({src.fieldType}).");
-
-				// Disable this element's output to prevent errors from propagating to downstream modules (e.g., Slicer)
-				dst.isActive = false;
-
-				// Communicate "no data" to downstream modules and safely halt execution
-				df.dataLoaded = false;
-
-				return;
-			}
-
 			dst.SetCoords(icoords);
-			dst.SetValues(newValues);
+			dst.AdoptValues(newValues);
+			dst.SetActive(true);
+			return dst;
+		}
+
+		private static void GetIrregularCell(float position, int length, out int lower, out int upper, out float fraction)
+		{
+			int cell = (int)Mathf.Floor(position);
+			// Float rounding can put the final sample past the last input index.
+			lower = Mathf.Min(cell, length - 1);
+			upper = Mathf.Min(lower + 1, length - 1);
+			fraction = cell == lower ? position - lower : 0f;
 		}
 	}
 }
