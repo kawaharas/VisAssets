@@ -103,45 +103,81 @@ namespace VisAssets
 
 		public void SetCoords(List<float>[] c)
 		{
-			coords = new float[4][];
-
+			if (c == null) throw new ArgumentNullException(nameof(c));
+			if (c.Length != 4)
+				throw new ArgumentException("Expected four coordinate lists.", nameof(c));
 			for (int i = 0; i < 4; i++)
 			{
-				coords[i] = c[i].ToArray();
+				if (c[i] == null)
+					throw new ArgumentException($"Coordinate list {i} is null.", nameof(c));
 			}
 
-			// for safety
-			if (coords[3].Length == 0)
+			if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
+				throw new InvalidOperationException("SetCoords requires three positive grid dimensions.");
+
+			long pointCount = checked((long)dims[0] * dims[1] * dims[2]);
+			if (pointCount > int.MaxValue)
+				throw new OverflowException("The grid point count exceeds Int32.MaxValue.");
+
+			var newCoords = new float[4][];
+			Vector3 newBoundMin = Vector3.zero;
+			Vector3 newBoundMax = Vector3.zero;
+
+			switch (fieldType)
 			{
-				for (int k = 0; k < dims[2]; k++)
-				{
-					for (int j = 0; j < dims[1]; j++)
+				case FieldType.UNIFORM:
+				case FieldType.RECTILINEAR:
+					for (int axis = 0; axis < 3; axis++)
 					{
-						for (int i = 0; i < dims[0]; i++)
+						if (c[axis].Count != dims[axis])
+							throw new ArgumentException($"Coordinate list {axis} must contain {dims[axis]} entries.", nameof(c));
+
+						float[] axisCoords = c[axis].ToArray();
+						float axisMin = axisCoords[0];
+						float axisMax = axisCoords[0];
+						for (int i = 1; i < axisCoords.Length; i++)
 						{
-							c[3].Add(c[0][i]);
-							c[3].Add(c[1][j]);
-							c[3].Add(c[2][k]);
+							axisMin = Mathf.Min(axisMin, axisCoords[i]);
+							axisMax = Mathf.Max(axisMax, axisCoords[i]);
 						}
+
+						newCoords[axis] = axisCoords;
+						newBoundMin[axis] = axisMin;
+						newBoundMax[axis] = axisMax;
 					}
-				}
-				coords[3] = c[3].ToArray();
-			}
+					newCoords[3] = Array.Empty<float>();
+					break;
 
-			boundMin = GetCoord(0, 0, 0);
-			boundMax = GetCoord(0, 0, 0);
-
-			for (int k = 0; k < dims[2]; k++)
-			{
-				for (int j = 0; j < dims[1]; j++)
+				case FieldType.IRREGULAR:
 				{
-					for (int i = 0; i < dims[0]; i++)
+					long xyzCount = checked(pointCount * 3L);
+					if (xyzCount > int.MaxValue)
+						throw new OverflowException("The irregular coordinate count exceeds Int32.MaxValue.");
+					if (c[3].Count != xyzCount)
+						throw new ArgumentException($"Irregular coordinates must contain {xyzCount} XYZ entries.", nameof(c));
+
+					for (int i = 0; i < 4; i++)
+						newCoords[i] = c[i].ToArray();
+
+					float[] xyz = newCoords[3];
+					newBoundMin = new Vector3(xyz[0], xyz[1], xyz[2]);
+					newBoundMax = newBoundMin;
+					for (int i = 3; i < xyz.Length; i += 3)
 					{
-						boundMin = Vector3.Min(boundMin, GetCoord(i, j, k));
-						boundMax = Vector3.Max(boundMax, GetCoord(i, j, k));
+						var point = new Vector3(xyz[i], xyz[i + 1], xyz[i + 2]);
+						newBoundMin = Vector3.Min(newBoundMin, point);
+						newBoundMax = Vector3.Max(newBoundMax, point);
 					}
+					break;
 				}
+
+				default:
+					throw new NotSupportedException($"Coordinate storage is not supported for field type {fieldType}.");
 			}
+
+			coords = newCoords;
+			boundMin = newBoundMin;
+			boundMax = newBoundMax;
 		}
 
 		public void SetFieldType(FieldType type)
