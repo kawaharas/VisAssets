@@ -222,16 +222,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 
-			for (int k = 0; k < meta.dims[2]; k++)
+			for (int axis = 0; axis < 3; axis++)
 			{
-				for (int j = 0; j < meta.dims[1]; j++)
+				if (coords[axis] == null || coords[axis].Count != meta.dims[axis])
 				{
-					for (int i = 0; i < meta.dims[0]; i++)
-					{
-						coords[3].Add(coords[0][i]);
-						coords[3].Add(coords[1][j]);
-						coords[3].Add(coords[2][k]);
-					}
+					Debug.LogError($"[ReadV5] Coordinate axis {axis} must contain {meta.dims[axis]} entries.");
+					yield break;
 				}
 			}
 
