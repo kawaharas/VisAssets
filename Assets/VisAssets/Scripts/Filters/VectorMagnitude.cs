@@ -301,34 +301,41 @@ namespace VisAssets.SciVis.Structured.VectorMagnitude
 		public override int BodyFunc()
 		{
 			if (pdf == null || pdf.elements == null || pdf.elements.Length < 1) return 0;
+			if (channelStates == null || channelStates.Length < 3 || channels == null || channels.Length < 3)
+				return 0;
 
-			// Identify active channels safely
 			activeChannels.Clear();
 			for (int i = 0; i < 3; i++)
 			{
-				if (channelStates[i] && channels[i] < pdf.elements.Length)
-				{
-					activeChannels.Add(i);
-				}
+				if (!channelStates[i]) continue;
+				if ((uint)channels[i] >= (uint)pdf.elements.Length) return 0;
+				activeChannels.Add(i);
 			}
 
 			if (activeChannels.Count == 0) return 0;
 
-			// Clone the base element
 			var baseElem = pdf.elements[channels[activeChannels[0]]];
-			df.elements[0] = baseElem.Clone();
-			df.elements[0].varName = "Magnitude";
-			df.coordinateSystem = pdf.coordinateSystem;
-			df.upAxis = pdf.upAxis;
-			df.scale  = pdf.scale;
-			df.offset = pdf.offset;
+			int[] dims = baseElem?.dims;
+			if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
+				return 0;
 
-			int dataSize = baseElem.dims[0] * baseElem.dims[1] * baseElem.dims[2];
+			long planeSize = (long)dims[0] * dims[1];
+			if (planeSize > int.MaxValue / dims[2]) return 0;
+			int dataSize = (int)(planeSize * dims[2]);
+
+			foreach (int c in activeChannels)
+			{
+				var component = pdf.elements[channels[c]];
+				int[] componentDims = component?.dims;
+				if (componentDims == null || componentDims.Length != 3 ||
+				    componentDims[0] != dims[0] || componentDims[1] != dims[1] || componentDims[2] != dims[2] ||
+				    component.values == null || component.values.Length != dataSize)
+					return 0;
+			}
+
 			float[] newValues = new float[dataSize];
 			bool  useUndef = baseElem.useUndef;
 			float undef    = baseElem.undef;
-			df.elements[0].useUndef = useUndef;
-			df.elements[0].undef    = undef;
 
 			float calcMin = float.MaxValue;
 			float calcMax = float.MinValue;
@@ -363,18 +370,26 @@ namespace VisAssets.SciVis.Structured.VectorMagnitude
 				}
 			}
 
-			df.elements[0].values = newValues;
+			var output = baseElem.Clone();
+			output.varName = "Magnitude";
+			output.AdoptValues(newValues);
+
 			this.dataMin = (validCount > 0) ? calcMin : 0f;
 			this.dataMax = (validCount > 0) ? calcMax : 1f;
 
 			if (validCount > 0)
 			{
-				df.elements[0].min = useOverrideRange ? overrideMin : calcMin;
-				df.elements[0].max = useOverrideRange ? overrideMax : calcMax;
-				df.elements[0].average = (float)(sum / validCount);
+				output.min = useOverrideRange ? overrideMin : calcMin;
+				output.max = useOverrideRange ? overrideMax : calcMax;
+				output.average = (float)(sum / validCount);
 			}
 
-			df.elements[0].isActive = true;
+			output.isActive = true;
+			df.coordinateSystem = pdf.coordinateSystem;
+			df.upAxis = pdf.upAxis;
+			df.scale  = pdf.scale;
+			df.offset = pdf.offset;
+			df.elements[0] = output;
 			return 1;
 		}
 
