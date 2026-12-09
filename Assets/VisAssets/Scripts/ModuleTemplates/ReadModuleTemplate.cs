@@ -1075,45 +1075,117 @@ namespace VisAssets
 		/// </summary>
 		protected IEnumerator CalcStatsForCurrentElementsRoutine()
 		{
-			if (df == null || df.elements == null) yield break;
+			return CalcStatsForElementsRoutine(df?.elements, null);
+		}
 
-			DataElement[] elements = df.elements;
+		private struct ElementStats
+		{
+			public DataElement element;
+			public float min;
+			public float max;
+			public float average;
+			public float variance;
+		}
 
-			Task statsTask = Task.Run(() =>
+		/// <summary>
+		/// Validates and calculates statistics before reporting whether all elements succeeded.
+		/// Keep the elements and their values stable until completion. The caller controls publication.
+		/// </summary>
+		protected IEnumerator CalcStatsForElementsRoutine(DataElement[] elements, Action<bool> onCompleted)
+		{
+			if (elements == null || elements.Length == 0)
 			{
-				for (int i = 0; i < elements.Length; i++)
-				{
-					DataElement e = elements[i];
+				Debug.LogError("[CalcStats] No data elements were provided.");
+				onCompleted?.Invoke(false);
+				yield break;
+			}
 
-					if (e.values == null || e.values.Length == 0)
-					{
-						continue;
-					}
+			var statsTask = Task.Run(() =>
+			{
+				for (int i = 0; i < elements.Length; i++) ValidateStatisticsInput(elements[i], i);
 
-					float min = float.MaxValue;
-					float max = float.MinValue;
-					double sum = 0;
-					double sumSq = 0;
-					long count = 0;
-
-					AccumulateStats(e.values, e.useUndef, e.undef, ref min, ref max, ref sum, ref sumSq, ref count);
-
-					if (count > 0)
-					{
-						e.min = min;
-						e.max = max;
-						e.average = (float)(sum / count);
-						e.variance = (float)((sumSq / count) - (e.average * e.average));
-					}
-				}
+				var results = new ElementStats[elements.Length];
+				for (int i = 0; i < elements.Length; i++) results[i] = CalculateElementStats(elements[i]);
+				return results;
 			});
 
 			yield return new WaitUntil(() => statsTask.IsCompleted);
 
-			if (statsTask.Exception != null)
+			if (statsTask.IsFaulted || statsTask.IsCanceled)
 			{
-				Debug.LogError($"[CalcStats] Error: {statsTask.Exception.InnerException?.Message}");
+				Debug.LogError($"[CalcStats] Error: {statsTask.Exception?.GetBaseException().Message ?? "Calculation canceled."}");
+				onCompleted?.Invoke(false);
+				yield break;
 			}
+
+			foreach (var result in statsTask.Result)
+			{
+				var element = result.element;
+				if (element == null) continue; // Preserve existing statistics when every value is undefined.
+
+				element.min = result.min;
+				element.max = result.max;
+				element.average = result.average;
+				element.variance = result.variance;
+			}
+			onCompleted?.Invoke(true);
+		}
+
+		private static void ValidateStatisticsInput(DataElement element, int index)
+		{
+			if (element == null || !element.HasValues)
+				throw new InvalidDataException($"Element {index} has no values.");
+
+			int[] dims = element.dims;
+			if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0)
+				throw new InvalidDataException($"Element {index} requires three positive grid dimensions.");
+
+			long pointCount = checked((long)dims[0] * dims[1] * dims[2]);
+			if (pointCount > int.MaxValue || pointCount != element.ValueCount)
+				throw new InvalidDataException($"Element {index} has {element.ValueCount} values for {pointCount} grid points.");
+		}
+
+		private ElementStats CalculateElementStats(DataElement element)
+		{
+			float min = float.MaxValue;
+			float max = float.MinValue;
+			double sum = 0;
+			double sumSq = 0;
+			long count = 0;
+			bool useUndef = element.useUndef;
+			float undefVal = element.undef;
+			float[] values = element.values;
+
+			if (values != null)
+			{
+				AccumulateStats(values, useUndef, undefVal, ref min, ref max, ref sum, ref sumSq, ref count);
+			}
+			else
+			{
+				int valueCount = element.ValueCount;
+				for (int i = 0; i < valueCount; i++)
+				{
+					float val = element.GetValue(i);
+					if (useUndef && System.Math.Abs(val - undefVal) < 1e-4f) continue;
+					if (val < min) min = val;
+					if (val > max) max = val;
+					sum += val;
+					sumSq += (double)val * val;
+					count++;
+				}
+			}
+
+			if (count == 0) return default;
+
+			float average = (float)(sum / count);
+			return new ElementStats
+			{
+				element = element,
+				min = min,
+				max = max,
+				average = average,
+				variance = (float)((sumSq / count) - (average * average))
+			};
 		}
 
 		/// <summary>
