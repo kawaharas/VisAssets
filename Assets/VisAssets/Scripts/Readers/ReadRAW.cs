@@ -128,7 +128,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		private void GenerateAndSetDataField(List<float> values)
 		{
-			var coords = new List<float>[4]; // 0:x, 1:y, 2:z, 3:(x, y, z)
+			var coords = new List<float>[4]; // X, Y, Z axes and an empty fourth slot.
 
 			for (int i = 0; i < 4; i++)
 			{
@@ -141,20 +141,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				for (int n = 0; n < dims[i]; n++)
 				{
 					coords[i].Add((float)n);
-				}
-			}
-
-			// Merge coordinates into the 4th list
-			for (int k = 0; k < dims.z; k++)
-			{
-				for (int j = 0; j < dims.y; j++)
-				{
-					for (int i = 0; i < dims.x; i++)
-					{
-						coords[3].Add(coords[0][i]);
-						coords[3].Add(coords[1][j]);
-						coords[3].Add(coords[2][k]);
-					}
 				}
 			}
 
