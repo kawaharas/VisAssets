@@ -217,6 +217,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		private class Particle
 		{
 			public Vector3   pos;
+			public bool      hasPosition;
 			public Vector3[] history    = new Vector3[TRAIL_SEGMENTS + 1];
 			public float[]   magHistory = new float[TRAIL_SEGMENTS + 1];
 			public float     life;
@@ -251,6 +252,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		private Vector3[] meshVertices;
 		private Color[]   meshColors;
 		private int[]     meshIndices;
+		private bool      meshNeedsIndices;
 
 		private DataElement[] elements       = new DataElement[3];
 		private List<int>     activeElements = new List<int>();
@@ -373,6 +375,11 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 				var p = particles[i];
 
 				if (p == null) return;
+				if (!p.hasPosition)
+				{
+					RespawnParticle(i);
+					return;
+				}
 
 				p.life += dt;
 
@@ -419,14 +426,16 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 					}
 				}
 
-				if (p.life > p.maxLife || (restrictToSlice && deltaPos.sqrMagnitude < 1e-8f))
+				Vector3 nextPosition = p.pos + deltaPos;
+				if (!IsPositionInBounds(nextPosition) || p.life > p.maxLife ||
+				    (restrictToSlice && deltaPos.sqrMagnitude < 1e-8f))
 				{
 					RespawnParticle(i);
 
 					return;
 				}
 
-				p.pos += deltaPos;
+				p.pos = nextPosition;
 
 				if (shiftHistory)
 				{
@@ -437,7 +446,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 					}
 				}
 				p.history[0]    = p.pos;
-				p.magHistory[0] = currentMag;
+				p.magHistory[0] = IsFinite(currentMag) ? currentMag : 0f;
 			});
 
 			BuildDynamicMesh();
@@ -634,6 +643,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		private void InitializeParticles()
 		{
 			dynamicMesh.Clear();
+			meshNeedsIndices = true;
 
 			int maxLimit = Application.platform == RuntimePlatform.Android ? 20000 : 100000;
 			int count = Mathf.Clamp(particleCount, 1, maxLimit);
@@ -671,10 +681,6 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 					}
 				}
 			}
-
-			dynamicMesh.SetVertices(meshVertices);
-			dynamicMesh.SetColors(meshColors);
-			dynamicMesh.SetIndices(meshIndices, MeshTopology.Lines, 0);
 		}
 
 		/// <summary>
@@ -682,19 +688,32 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		/// </summary>
 		private void RespawnParticle(int i)
 		{
+			Particle particle = particles[i];
+			particle.hasPosition = false;
 			if (activeElements.Count == 0 || pdf == null || elements == null) return;
+
+			int axis = sliceHelper.axis;
+			if ((uint)axis >= 3) return;
+
+			float s = sliceHelper.value;
+			float min = boundMin[axis];
+			float max = boundMax[axis];
+			if (!IsCoordinateInBounds(s, min, max)) return;
+
+			float offsetPosition = s + zOffset;
+			// At a boundary or on a single-layer axis, seed on the original plane if the offset leaves the grid.
+			if (restrictToSlice && IsCoordinateInBounds(offsetPosition, min, max))
+				s = offsetPosition;
 
 			float r1 = (float)threadRnd.Value.NextDouble();
 			float r2 = (float)threadRnd.Value.NextDouble();
-			Vector3 pos = Vector3.zero;
+			Vector3 pos;
 
-			float s = restrictToSlice ? sliceHelper.value + zOffset : sliceHelper.value;
-
-			if (sliceHelper.axis == 0)
+			if (axis == 0)
 			{
 				pos = new Vector3(s, boundMin.y + (boundMax.y - boundMin.y) * r1, boundMin.z + (boundMax.z - boundMin.z) * r2);
 			}
-			else if (sliceHelper.axis == 1)
+			else if (axis == 1)
 			{
 				pos = new Vector3(boundMin.x + (boundMax.x - boundMin.x) * r1, s, boundMin.z + (boundMax.z - boundMin.z) * r2);
 			}
@@ -703,19 +722,22 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 				pos = new Vector3(boundMin.x + (boundMax.x - boundMin.x) * r1, boundMin.y + (boundMax.y - boundMin.y) * r2, s);
 			}
 
-			particles[i].pos = pos;
-			particles[i].life = 0;
-			particles[i].maxLife = 1.0f + (float)threadRnd.Value.NextDouble() * 3.0f;
+			if (!IsPositionInBounds(pos)) return;
 
-			bool isValid;
-			Vector3 vel = GetVelocityAt(pos, out isValid);
+			particle.pos = pos;
+			particle.life = 0;
+			particle.maxLife = 1.0f + (float)threadRnd.Value.NextDouble() * 3.0f;
+
+			Vector3 vel = GetVelocityAt(pos, out bool isValid);
 			float initialMag = isValid ? vel.magnitude : 0f;
+			if (!IsFinite(initialMag)) initialMag = 0f;
 
 			for (int j = 0; j <= TRAIL_SEGMENTS; j++)
 			{
-				particles[i].history[j]    = pos;
-				particles[i].magHistory[j] = initialMag;
+				particle.history[j]    = pos;
+				particle.magHistory[j] = initialMag;
 			}
+			particle.hasPosition = true;
 		}
 
 		/// <summary>
@@ -723,13 +745,28 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		/// </summary>
 		private void BuildDynamicMesh()
 		{
+			if (!IsPositionInBounds(boundMin) || !IsPositionInBounds(boundMax))
+			{
+				if (!meshNeedsIndices) dynamicMesh.Clear();
+				meshNeedsIndices = true;
+				return;
+			}
+
 			Parallel.For(0, particles.Length, i =>
 			{
 				var p = particles[i];
 
-				if (p == null) return;
-
 				int vIdx = i * (TRAIL_SEGMENTS + 1);
+				if (p == null || !p.hasPosition)
+				{
+					// Keep the existing line indices, but give this particle only degenerate, invisible segments.
+					for (int j = 0; j <= TRAIL_SEGMENTS; j++)
+					{
+						meshVertices[vIdx + j] = boundMin;
+						meshColors[vIdx + j] = Color.clear;
+					}
+					return;
+				}
 
 				for (int j = 0; j <= TRAIL_SEGMENTS; j++)
 				{
@@ -763,7 +800,29 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 			dynamicMesh.SetVertices(meshVertices);
 			dynamicMesh.SetColors(meshColors);
+			if (meshNeedsIndices)
+			{
+				dynamicMesh.SetIndices(meshIndices, MeshTopology.Lines, 0);
+				meshNeedsIndices = false;
+			}
 			dynamicMesh.RecalculateBounds();
+		}
+
+		private static bool IsFinite(float value)
+		{
+			return !float.IsNaN(value) && !float.IsInfinity(value);
+		}
+
+		private static bool IsCoordinateInBounds(float value, float min, float max)
+		{
+			return IsFinite(value) && value >= min && value <= max;
+		}
+
+		private bool IsPositionInBounds(Vector3 position)
+		{
+			return IsCoordinateInBounds(position.x, boundMin.x, boundMax.x) &&
+			       IsCoordinateInBounds(position.y, boundMin.y, boundMax.y) &&
+			       IsCoordinateInBounds(position.z, boundMin.z, boundMax.z);
 		}
 
 		/// <summary>
@@ -779,9 +838,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 			if (element == null || element.values == null) return Vector3.zero;
 
-			if (position.x < boundMin.x || position.x > boundMax.x ||
-				position.y < boundMin.y || position.y > boundMax.y ||
-				position.z < boundMin.z || position.z > boundMax.z) return Vector3.zero;
+			if (!IsPositionInBounds(position)) return Vector3.zero;
 
 			int ix = FindIndex(element.coords[0], position.x, element.dims[0]);
 			int iy = FindIndex(element.coords[1], position.y, element.dims[1]);
@@ -793,10 +850,10 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 			for (int n = 0; n < 3; n++)
 			{
-				if (elements[n] != null && elements[n].isActive && elements[n].values != null)
-				{
-					result[n] = GetValueSimple(elements[n], ix, iy, iz);
-				}
+				DataElement component = elements[n];
+				if (component == null || !component.isActive) continue;
+				if (!TryGetValueSimple(component, ix, iy, iz, out float value)) return Vector3.zero;
+				result[n] = value;
 			}
 
 			isValid = true;
@@ -809,7 +866,8 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		/// </summary>
 		private int FindIndex(float[] coords, float val, int size)
 		{
-			if (coords == null || size <= 1) return -1;
+			if (coords == null || size <= 0 || coords.Length < size) return -1;
+			if (size == 1) return coords[0] == val ? 0 : -1;
 
 			bool isAsc = coords[0] < coords[size - 1];
 
@@ -831,13 +889,22 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		/// <summary>
 		/// Fetches the scalar value from the data array at the specified grid indices.
 		/// </summary>
-		private float GetValueSimple(DataElement el, int x, int y, int z)
+		private static bool TryGetValueSimple(DataElement el, int x, int y, int z, out float value)
 		{
-			int index = z * el.dims[0] * el.dims[1] + y * el.dims[0] + x;
+			value = 0f;
+			if (el.values == null || x >= el.dims[0] || y >= el.dims[1] || z >= el.dims[2])
+				return false;
 
-			if (index < 0 || index >= el.values.Length) return 0f;
+			long index = ((long)z * el.dims[1] + y) * el.dims[0] + x;
+			if (index < 0 || index >= el.values.Length) return false;
 
-			return el.values[index];
+			value = el.values[(int)index];
+			return IsValidVelocityComponent(el, value);
+		}
+
+		private static bool IsValidVelocityComponent(DataElement element, float value)
+		{
+			return IsFinite(value) && (!element.useUndef || value != element.undef);
 		}
 
 		/// <summary>
@@ -897,16 +964,25 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 			for (int i = 0; i < size; i++)
 			{
 				Vector3 vec = Vector3.zero;
+				bool validSample = true;
 
 				for (int n = 0; n < 3; n++)
 				{
-					if (elements[n] != null && elements[n].isActive && elements[n].values != null && i < elements[n].values.Length)
+					DataElement component = elements[n];
+					if (component == null || !component.isActive) continue;
+					if (component.values == null || i >= component.values.Length ||
+					    !IsValidVelocityComponent(component, component.values[i]))
 					{
-						vec[n] = elements[n].values[i];
+						validSample = false;
+						break;
 					}
+
+					vec[n] = component.values[i];
 				}
 
+				if (!validSample) continue;
 				float mag = vec.magnitude;
+				if (!IsFinite(mag)) continue;
 
 				if (mag < magMin)
 				{
