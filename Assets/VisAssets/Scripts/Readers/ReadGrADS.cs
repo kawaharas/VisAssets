@@ -99,10 +99,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 					EditorGUI.EndDisabledGroup();
 
-					if (mod.ParsedTimeInfo.StartTime != DateTime.MinValue)
+					if (mod.currentParsedStep >= 0 && mod.ParsedTimeInfo.StartTime != DateTime.MinValue)
 					{
-						DateTime t = mod.ParsedTimeInfo.GetTimeAtStep(currentStep.intValue);
-						EditorGUILayout.LabelField("Current Time", t.ToString("yyyy-MM-dd HH:mm:ss") + " (UTC)");
+						DateTime t = mod.ParsedTimeInfo.GetTimeAtStep(mod.currentParsedStep);
+						EditorGUILayout.LabelField("Loaded Time", t.ToString("yyyy-MM-dd HH:mm:ss") + " (UTC)");
 					}
 				}
 			}
@@ -167,6 +167,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			public int bytesPerStep;
 		}
 
+		// The cache and parsed step describe the published data. dataSource and currentStep are requests.
 		private Dataset cachedDataset;
 		private int requestVersion;
 		public int currentParsedStep = -1;
@@ -260,20 +261,26 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			offsets = new float[3];
 		}
 
+		protected override bool NotifyOnDataCommitOnly => true;
+
 		/// <summary>
 		/// The main execution function of the module that triggers the data loading.
 		/// </summary>
 		public override int BodyFunc()
 		{
-			if (string.IsNullOrEmpty(dataSource)) return 0;
+			if (string.IsNullOrEmpty(dataSource))
+			{
+				requestVersion++;
+				return 0;
+			}
 
 			if (cachedDataset != null && dataSource == cachedDataset.ctlPath)
 			{
+				UpdateScaling();
 				SetData(currentStep);
 				return 1;
 			}
 
-			df.dataLoaded = false;
 			StartCoroutine(Load(dataSource, ++requestVersion));
 
 			return 1;
@@ -293,7 +300,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		public void UpdateScaling()
 		{
-			if (!isGeometryInitialized) return;
+			if (!isGeometryInitialized || dataSource != cachedDataset?.ctlPath ||
+			    (zScale == prev_zScale && zUnit == prev_zUnit)) return;
 
 			// Preserve the coordinate system conversion sign (-1 or 1)
 			float currentZSign = Mathf.Sign(transform.localScale.z);
@@ -324,6 +332,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			float finalScaleZ = baseNewScaleZ * zScale * currentOverallScale * currentZSign;
 
 			transform.localScale = new Vector3(finalScaleX, finalScaleY, finalScaleZ);
+			prev_zScale = zScale;
+			prev_zUnit  = zUnit;
 
 			SetParentChangedIntoAllChildren();
 		}
@@ -378,7 +388,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			GrADSMeta loadedMeta = null;
 			try
 			{
-				loadedMeta = ParseCtl(ctlText);
+				loadedMeta = ParseCtl(source, ctlText);
 			}
 			catch (Exception ex)
 			{
@@ -409,7 +419,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					: Path.Combine(Application.streamingAssetsPath, loadedMeta.dataFile);
 				Task<byte[]> loadTask = Task.Run(() => File.ReadAllBytes(absolutePath));
 				yield return new WaitUntil(() => loadTask.IsCompleted);
-				if (!IsCurrentRequest(source, version)) yield break;
+				if (!IsCurrentRequest(source, version) || loadTask.IsCanceled) yield break;
 
 				if (loadTask.IsFaulted)
 				{
@@ -426,7 +436,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			Debug.Log("[ReadGrADS] Data loaded. Calculating Global Statistics...");
 			Task statsTask = Task.Run(() => CalculateGlobalStats(dataset));
 			yield return new WaitUntil(() => statsTask.IsCompleted);
-			if (!IsCurrentRequest(source, version)) yield break;
+			if (!IsCurrentRequest(source, version) || statsTask.IsCanceled) yield break;
 			if (statsTask.IsFaulted)
 			{
 				Debug.LogError($"[ReadGrADS] Global Stats Error: {statsTask.Exception.InnerException.Message}");
@@ -525,13 +535,11 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		}
 
 		/// <summary>
-		/// Applies GrADS-specific coordinate offsets and scales before notifying downstream modules.
+		/// Applies GrADS-specific coordinate offsets and scales before publishing the load.
 		/// Prevents overwriting geometry transformations on continuous parameter updates.
 		/// </summary>
 		protected override void ApplyLoadedData()
 		{
-			df.dataLoaded = true;
-
 			if (!isGeometryInitialized)
 			{
 				CalcOffsets();
@@ -541,7 +549,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				prev_zUnit  = zUnit;
 			}
 
-			SetParentChangedIntoAllChildren();
+			df.dataLoaded = true;
 		}
 
 		/// <summary>
@@ -593,6 +601,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		public override void SetData(int step)
 		{
+			currentStep = step;
 			Dataset dataset = cachedDataset;
 			if (dataset == null || dataset.ctlPath != dataSource) return;
 			if (df.dataLoaded && step == currentParsedStep)
@@ -613,16 +622,31 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				yield break;
 			}
 
-			Task<List<float>[]> parseTask = Task.Run(() => DecodeStep(dataset, step));
-			yield return new WaitUntil(() => parseTask.IsCompleted);
-			if (!IsCurrentRequest(dataset.ctlPath, version)) yield break;
-			if (parseTask.IsFaulted)
+			bool newDataset = cachedDataset != dataset;
+			List<float>[] parsedValues;
+			while (true)
 			{
-				Debug.LogError($"[ReadGrADS] Parse Error at step {step}: {parseTask.Exception.InnerException.Message}");
-				yield break;
+				int decodeStep = step;
+				Task<List<float>[]> parseTask = Task.Run(() => DecodeStep(dataset, decodeStep));
+				yield return new WaitUntil(() => parseTask.IsCompleted);
+				if (!IsCurrentRequest(dataset.ctlPath, version) || parseTask.IsCanceled) yield break;
+				if (parseTask.IsFaulted)
+				{
+					Debug.LogError($"[ReadGrADS] Parse Error at step {step}: {parseTask.Exception.InnerException.Message}");
+					yield break;
+				}
+
+				// The requested time can change while a replacement CTL is loading.
+				int requestedStep = newDataset ? Mathf.Clamp(currentStep, 0, Math.Max(dataset.metadata.dims[3], 1) - 1) : step;
+				if (requestedStep == step)
+				{
+					parsedValues = parseTask.Result;
+					break;
+				}
+
+				step = requestedStep;
 			}
 
-			List<float>[] parsedValues = parseTask.Result;
 			var elements = new DataElement[dataset.elements.Length];
 			for (int i = 0; i < elements.Length; i++)
 			{
@@ -631,11 +655,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				elements[i].SetActive(true);
 			}
 
-			df.dataLoaded = false;
+			ModuleState change = cachedDataset == null ? ModuleState.PARAMETER_CHANGED :
+				cachedDataset.ctlPath == dataset.ctlPath ? ModuleState.TIMESTEP_CHANGED : ModuleState.DATAFIELD_CHANGED;
+
 			dataset.elements = elements;
 			df.elements = elements;
 			currentParsedStep = step;
-			if (cachedDataset != dataset)
+			if (newDataset)
 			{
 				cachedDataset = dataset;
 				GrADSMeta meta = dataset.metadata;
@@ -663,6 +689,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 
 			ApplyLoadedData();
+			SetParentChangedIntoAllChildren(change);
 		}
 
 		private List<float>[] DecodeStep(Dataset dataset, int step)
@@ -834,10 +861,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// <summary>
 		/// Parses the GrADS control (CTL) file to extract metadata such as dimensions, variables, and time information.
 		/// </summary>
-		private GrADSMeta ParseCtl(string text)
+		private GrADSMeta ParseCtl(string source, string text)
 		{
 			GrADSMeta m = new GrADSMeta();
-			string filePath = Path.GetDirectoryName(dataSource);
+			string filePath = Path.GetDirectoryName(source);
 
 			using (StringReader reader = new StringReader(text))
 			{
@@ -913,7 +940,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						{
 							line = reader.ReadLine();
 
-							if (line == null) break;
+							if (line == null)
+								throw new InvalidDataException($"Expected {varnum} variables in VARS, found {n}.");
 
 							string[] vTokens = line.Split(new char[0], StringSplitOptions.RemoveEmptyEntries);
 

@@ -417,13 +417,13 @@ namespace VisAssets
 			if (activation.GetParameterChanged() == ModuleState.PARAMETER_CHANGED)
 			{
 				// Turn off the flag until data loading is complete
-				df.dataLoaded = false;
+				if (!NotifyOnDataCommitOnly) df.dataLoaded = false;
 
 				GetParameters();
 
 				if (BodyFunc() == 1)
 				{
-					SetParentChangedIntoAllChildren();
+					if (!NotifyOnDataCommitOnly) SetParentChangedIntoAllChildren();
 				}
 				else
 				{
@@ -433,6 +433,9 @@ namespace VisAssets
 				activation.SetParameterChanged(ModuleState.UNCHANGED);
 			}
 		}
+
+		// Opt-in readers keep the published data available and notify after committing a load.
+		protected virtual bool NotifyOnDataCommitOnly => false;
 
 		/// <summary>
 		/// Virtual method to be overridden by derived classes. Initializes module-specific settings.
@@ -472,7 +475,7 @@ namespace VisAssets
 			{
 				currentStep = step;
 				SetData(step);
-				SetParentChangedIntoAllChildren();
+				if (!NotifyOnDataCommitOnly) SetParentChangedIntoAllChildren();
 			}
 		}
 
