@@ -181,10 +181,15 @@ namespace VisAssets.SciVis.Structured.ExtracterScalar
 
 		public override int BodyFunc()
 		{
-			if (pdf == null || pdf.elements == null || pdf.elements.Length <= channel) return 0;
+			var parentElements = pdf?.elements;
+			if (parentElements == null || (uint)channel >= (uint)parentElements.Length || parentElements[channel] == null)
+			{
+				df.elements[0] = new DataElement();
+				return 0;
+			}
 
 			// Shallow copy the selected element metadata and arrays
-			df.elements[0] = pdf.elements[channel].Clone();
+			df.elements[0] = parentElements[channel].Clone();
 			df.coordinateSystem = pdf.coordinateSystem;
 			df.upAxis = pdf.upAxis;
 			df.scale  = pdf.scale;
@@ -204,16 +209,19 @@ namespace VisAssets.SciVis.Structured.ExtracterScalar
 			return 1;
 		}
 
+		protected override void OnDataFieldChanged()
+		{
+			channel = 0;
+		}
+
 		public override void ReSetParameters()
 		{
-			if (pdf == null || pdf.elements == null) return;
-
-			int varNum = pdf.elements.Length;
+			int varNum = pdf?.elements?.Length ?? 0;
 			varNames = new string[varNum];
 
 			for (int i = 0; i < varNum; i++)
 			{
-				var varName = pdf.elements[i].varName;
+				var varName = pdf.elements[i]?.varName;
 
 				if (!string.IsNullOrEmpty(varName))
 				{
@@ -228,12 +236,8 @@ namespace VisAssets.SciVis.Structured.ExtracterScalar
 
 		public override void SetParameters()
 		{
-/*
-			if (pdf != null && pdf.elements != null && pdf.elements.Length > 0)
-			{
-				channel = Mathf.Clamp(channel, 0, pdf.elements.Length - 1);
-			}
-*/		}
+			if (!IsParentChange(activation.GetParentChanged())) ResetUICore();
+		}
 
 		public override void ResetUI()
 		{
@@ -245,9 +249,10 @@ namespace VisAssets.SciVis.Structured.ExtracterScalar
 			var dropdown = dropdownObj.GetComponent<Dropdown>();
 			dropdown.ClearOptions();
 
-			for (int i = 0; i < pdf.elements.Length; i++)
+			int varNum = pdf?.elements?.Length ?? 0;
+			for (int i = 0; i < varNum; i++)
 			{
-				var varName = pdf.elements[i].varName;
+				var varName = pdf.elements[i]?.varName;
 
 				if (!string.IsNullOrEmpty(varName))
 				{
@@ -259,7 +264,8 @@ namespace VisAssets.SciVis.Structured.ExtracterScalar
 				}
 			}
 
-			dropdown.interactable = true;
+			dropdown.interactable = varNum > 0;
+			dropdown.SetValueWithoutNotify(channel);
 			dropdown.RefreshShownValue();
 		}
 

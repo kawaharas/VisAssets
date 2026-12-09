@@ -1,5 +1,4 @@
 ﻿using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 #if UNITY_EDITOR
@@ -134,8 +133,6 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 		[ReadOnly]
 		public string[] varNames = { };
 
-		private List<int> activeChannels;
-
 		[SerializeField]
 		private int activeChannelNum;
 
@@ -151,7 +148,6 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 
 		public override void InitModule()
 		{
-			activeChannels   = new List<int>();
 			activeChannelNum = 0;
 
 			// Ensure arrays are perfectly initialized to a length of 3 at runtime,
@@ -164,17 +160,20 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 
 		public override int BodyFunc()
 		{
-			if (pdf == null || pdf.elements == null) return 0;
+			if (pdf == null) return 0;
 
+			CheckActiveElements(pdf.elements);
 			for (int i = 0; i < 3; i++)
 			{
-				// Prevent out-of-bounds if df.elements is temporarily smaller than 3
-				if (df.elements == null || i >= df.elements.Length) break;
-
-				// Prevent out-of-bounds error if a preset channel exceeds loaded data
-				if (channels[i] < pdf.elements.Length)
+				if (activeChannelNum > 0 && channelStates[i])
 				{
-					df.elements[i] = pdf.elements[channels[i]].Clone();
+					var element = pdf.elements[channels[i]].Clone();
+					element.SetActive(true);
+					df.elements[i] = element;
+				}
+				else
+				{
+					df.elements[i] = new DataElement();
 				}
 			}
 			df.coordinateSystem = pdf.coordinateSystem;
@@ -182,21 +181,23 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 			df.scale  = pdf.scale;
 			df.offset = pdf.offset;
 
-			CheckActiveElements();
-
 			return 1;
+		}
+
+		protected override void OnDataFieldChanged()
+		{
+			System.Array.Clear(channels, 0, channels.Length);
+			System.Array.Clear(channelStates, 0, channelStates.Length);
 		}
 
 		public override void ReSetParameters()
 		{
-			if (pdf == null || pdf.elements == null) return;
-
-			int varNum = pdf.elements.Length;
+			int varNum = pdf?.elements?.Length ?? 0;
 			varNames = new string[varNum];
 
 			for (int i = 0; i < varNum; i++)
 			{
-				var varName = pdf.elements[i].varName;
+				var varName = pdf.elements[i]?.varName;
 
 				if (!string.IsNullOrEmpty(varName))
 				{
@@ -211,12 +212,14 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 
 		public override void SetParameters()
 		{
+			if (!IsParentChange(activation.GetParentChanged())) ResetUICore();
 		}
 
 		public override void ResetUI()
 		{
 			if (UIPanel == null) return;
 
+			int varNum = pdf?.elements?.Length ?? 0;
 			for (int n = 0; n < 3; n++)
 			{
 				char axis = (char)('U' + n);
@@ -230,9 +233,9 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 
 				dropdown.ClearOptions();
 
-				for (int i = 0; i < pdf.elements.Length; i++)
+				for (int i = 0; i < varNum; i++)
 				{
-					var varName = pdf.elements[i].varName;
+					var varName = pdf.elements[i]?.varName;
 
 					if (!string.IsNullOrEmpty(varName))
 					{
@@ -244,7 +247,10 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 					}
 				}
 
-				dropdown.interactable = toggle.isOn;
+				toggle.SetIsOnWithoutNotify(channelStates[n]);
+				toggle.interactable = varNum > 0;
+				dropdown.SetValueWithoutNotify(channels[n]);
+				dropdown.interactable = varNum > 0 && channelStates[n];
 				dropdown.RefreshShownValue();
 			}
 		}
@@ -267,93 +273,41 @@ namespace VisAssets.SciVis.Structured.ExtractVector
 		/// Validates if all selected elements share the exact same dimensions and undefined value settings.
 		/// If validation fails, downstream modules will not receive active vector data.
 		/// </summary>
-		private void CheckActiveElements()
+		private void CheckActiveElements(DataElement[] parentElements)
 		{
-			// deactivates all selected elements and make a list of active elements
 			activeChannelNum = 0;
-			if (activeChannels == null) activeChannels = new List<int>();
-			activeChannels.Clear();
+			if (parentElements == null) return;
 
-			// Safety guard for null or empty elements array
-			if (df.elements == null || df.elements.Length == 0) return;
-
-//			int limit = Mathf.Min(3, df.elements.Length);
-			int limit = Mathf.Min(3, Mathf.Min(df.elements.Length, channelStates.Length));
-			for (int i = 0; i < limit; i++)
-//			for (int i = 0; i < 3; i++)
-			{
-				if (df.elements[i] != null)
-				{
-					df.elements[i].isActive = false;
-				}
-
-				if (channelStates[i])
-				{
-					activeChannels.Add(i);
-				}
-			}
-
-			if (activeChannels.Count == 0) return;
-
-			// check if all active elements have the same dimension
-			bool isCompatible = true;
-			int[] dims = new int[3] { -1, -1, -1 };
-
-			// get variables in the first active element
-			int idx = activeChannels[0];
-//			if (df.elements[idx] == null || df.elements[idx].dims == null || df.elements[idx].dims.Length < 3) return;
-			if (idx >= df.elements.Length || df.elements[idx] == null || df.elements[idx].dims == null || df.elements[idx].dims.Length < 3) return;
-
+			DataElement first = null;
+			int count = 0;
 			for (int i = 0; i < 3; i++)
 			{
-				dims[i] = df.elements[idx].dims[i];
-			}
+				if (!channelStates[i]) continue;
 
-			bool useUndef = df.elements[idx].useUndef;
-			float undef   = df.elements[idx].undef;
+				int channel = channels[i];
+				if ((uint)channel >= (uint)parentElements.Length) return;
 
-			// compare variables in the first active element 
-			// with variables in other active elements
-			for (int i = 1; i < activeChannels.Count; i++)
-			{
-				idx = activeChannels[i];
-//				if (df.elements[idx] == null || df.elements[idx].dims == null || df.elements[idx].dims.Length < 3)
-				if (idx >= df.elements.Length || df.elements[idx] == null || df.elements[idx].dims == null || df.elements[idx].dims.Length < 3)
+				var element = parentElements[channel];
+				if (element == null || !element.isActive || element.dims == null || element.dims.Length < 3) return;
+
+				if (first == null)
 				{
-					isCompatible = false;
-					break;
+					first = element;
 				}
-
-				for (int n = 0; n < 3; n++)
+				else
 				{
-					if (dims[n] != df.elements[idx].dims[n])
+					for (int axis = 0; axis < 3; axis++)
 					{
-						isCompatible = false;
+						if (element.dims[axis] != first.dims[axis]) return;
 					}
+
+					if (element.useUndef != first.useUndef || (first.useUndef && element.undef != first.undef)) return;
 				}
 
-				if (useUndef != df.elements[idx].useUndef || (useUndef && undef != df.elements[idx].undef))
-				{
-					isCompatible = false;
-				}
+				count++;
 			}
 
-			// activate elements of the selected channels
-			if (isCompatible)
-			{
-				for (int i = 0; i < activeChannels.Count; i++)
-				{
-					idx = activeChannels[i];
-//					df.elements[idx].isActive = true;
-					// Safety check before activation
-					if (idx < df.elements.Length && df.elements[idx] != null)
-					{
-						df.elements[idx].isActive = true;
-					}
-				}
-
-				activeChannelNum = activeChannels.Count;
-			}
+			activeChannelNum = count;
 		}
 	}
 }

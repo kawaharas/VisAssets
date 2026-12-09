@@ -18,7 +18,8 @@ namespace VisAssets.SciVis.Structured.ExtractVector.UI
 			toggle.onValueChanged.AddListener(OnValueChanged);
 			if (dropdown != null)
 			{
-				dropdown.GetComponent<Dropdown>().interactable = false;
+				var selector = dropdown.GetComponent<Dropdown>();
+				selector.interactable = toggle.isOn && selector.options.Count > 0;
 			}
 		}
 
@@ -45,7 +46,11 @@ namespace VisAssets.SciVis.Structured.ExtractVector.UI
 					default:
 						break;
 				}
-				dropdown.GetComponent<Dropdown>().interactable = value;
+				if (dropdown != null)
+				{
+					var selector = dropdown.GetComponent<Dropdown>();
+					selector.interactable = value && selector.options.Count > 0;
+				}
 			}
 		}
 	}

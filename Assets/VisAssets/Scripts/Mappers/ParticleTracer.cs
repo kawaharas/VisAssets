@@ -357,12 +357,12 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 
 		public override void IdleFunc()
 		{
-			if (!IsDataLoadedToParent() || dynamicMesh == null || particles == null) return;
+			if (!IsDataLoadedToParent() || dynamicMesh == null || particles == null || activeElements.Count == 0) return;
 
 			int maxLimit = Application.platform == RuntimePlatform.Android ? 20000 : 100000;
 			int expectedCount = Mathf.Clamp(particleCount, 1, maxLimit);
 
-			if (activeElements.Count == 0 || meshVertices == null || meshVertices.Length != expectedCount * (TRAIL_SEGMENTS + 1))
+			if (meshVertices == null || meshVertices.Length != expectedCount * (TRAIL_SEGMENTS + 1))
 			{
 				ReSetParameters();
 				if (activeElements.Count == 0 || particles == null) return;
@@ -489,6 +489,8 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 			if (pdf == null || pdf.elements == null || pdf.elements.Length < 3)
 			{
 				activeElements.Clear();
+				Array.Clear(elements, 0, elements.Length);
+				ClearDynamicMesh();
 
 				return;
 			}
@@ -508,7 +510,13 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 				}
 			}
 
-			if (activeElements.Count > 0 && elements[activeElements[0]] != null && elements[activeElements[0]].coords != null)
+			if (activeElements.Count == 0)
+			{
+				ClearDynamicMesh();
+				return;
+			}
+
+			if (elements[activeElements[0]].coords != null)
 			{
 				var active = elements[activeElements[0]];
 
@@ -661,13 +669,18 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 			}
 	}
 
+		private void ClearDynamicMesh()
+		{
+			if (dynamicMesh != null) dynamicMesh.Clear();
+			meshNeedsIndices = true;
+		}
+
 		/// <summary>
 		/// Initializes the particle array and creates the dynamic mesh structures.
 		/// </summary>
 		private void InitializeParticles()
 		{
-			dynamicMesh.Clear();
-			meshNeedsIndices = true;
+			ClearDynamicMesh();
 
 			int maxLimit = Application.platform == RuntimePlatform.Android ? 20000 : 100000;
 			int count = Mathf.Clamp(particleCount, 1, maxLimit);
