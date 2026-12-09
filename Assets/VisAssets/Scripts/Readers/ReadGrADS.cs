@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -156,12 +157,19 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		public double ScaleRatioPerMeter { get; private set; } = 1.0;
 
-		private byte[] bytedata;
-		private GrADSMeta meta;
-		private List<float>[] coords;
+		private class Dataset
+		{
+			public string ctlPath;
+			public GrADSMeta metadata;
+			public byte[] binary;
+			public List<float>[] coords;
+			public DataElement[] elements;
+			public int bytesPerStep;
+		}
 
+		private Dataset cachedDataset;
+		private int requestVersion;
 		public int currentParsedStep = -1;
-		private string cachedDataSource = "";
 		private bool isGeometryInitialized = false;
 
 		// --- Caching variables for safe scaling updates ---
@@ -237,7 +245,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			useHeaderSkipMenu = false;
 			upAxis = DataField.UpAxis.Z;
 			currentParsedStep = -1;
-			cachedDataSource = "";
+			cachedDataset = null;
 			isGeometryInitialized = false;
 			zUnit  = ZUnit.METERS;
 			zScale = 1.0f;
@@ -259,16 +267,14 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		{
 			if (string.IsNullOrEmpty(dataSource)) return 0;
 
-			if (dataSource == cachedDataSource && bytedata != null)
+			if (cachedDataset != null && dataSource == cachedDataset.ctlPath)
 			{
 				SetData(currentStep);
 				return 1;
 			}
 
-			cachedDataSource = dataSource;
-			currentParsedStep = -1;
-
-			StartCoroutine(Load());
+			df.dataLoaded = false;
+			StartCoroutine(Load(dataSource, ++requestVersion));
 
 			return 1;
 		}
@@ -362,151 +368,160 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// <summary>
 		/// Coroutine that orchestrates the GrADS data loading, metadata parsing, and background data processing.
 		/// </summary>
-		IEnumerator Load()
+		IEnumerator Load(string source, int version)
 		{
-			if (dataSource == cachedDataSource && bytedata != null)
+			string ctlText = null;
+			Debug.Log($"[ReadGrADS] Loading Control File: {source}");
+			yield return StartCoroutine(FetchTextRoutine(source, text => ctlText = text));
+			if (!IsCurrentRequest(source, version) || string.IsNullOrEmpty(ctlText)) yield break;
+
+			GrADSMeta loadedMeta = null;
+			try
 			{
-				int step = currentStep > 0 ? currentStep : 0;
-				yield return StartCoroutine(SetDataAsync(step));
+				loadedMeta = ParseCtl(ctlText);
+			}
+			catch (Exception ex)
+			{
+				Debug.LogError($"[ReadGrADS] Invalid control file: {ex.Message}");
+			}
+
+			if (loadedMeta == null) yield break;
+			if (string.IsNullOrEmpty(loadedMeta.dataFile))
+			{
+				Debug.LogError("[ReadGrADS] The control file does not specify a binary data file.");
 				yield break;
 			}
 
-			cachedDataSource = dataSource;
-			currentParsedStep = -1;
-			isGeometryInitialized = false;
-
-			string ctlText = null;
-			bool hasError = false;
-
-			Debug.Log($"[ReadGrADS] Loading Control File: {dataSource}");
-
-			yield return StartCoroutine(FetchTextRoutine(dataSource, (text) => { ctlText = text; }, (err) => { hasError = true; }));
-
-			if (hasError || string.IsNullOrEmpty(ctlText)) yield break;
-
-			meta = ParseCtl(ctlText);
-
-			if (meta.dims[0] * meta.dims[1] * meta.dims[2] == 0) yield break;
-
-			this.ParsedTimeInfo = meta.timeInfo;
-
-			useUndef = meta.useUndef;
-			undef = meta.undef;
-			byteswap = meta.byteswap;
-			skipHeader = meta.headerBytes > 0;
-			headerBytes = meta.headerBytes;
-
-			coords = new List<float>[4];
-			for (int i = 0; i < 3; i++)
-			{
-				if (meta.coords[i].Count < meta.dims[i])
-				{
-					Debug.LogError($"[ReadGrADS] Axis {i} contains fewer coordinates than its declared dimension.");
-					yield break;
-				}
-				coords[i] = new List<float>(meta.coords[i]);
-			}
-
-			coords[3] = new List<float>();
-
-			df.CreateElements(meta.varInfo.Count);
-			df.upAxis = this.upAxis;
-			df.coordinateSystem = DataField.CoordinateSystem.RIGHT_HANDED;
-			logicalFields.Clear();
-
-			for (int i = 0; i < meta.varInfo.Count; i++)
-			{
-				int levels = meta.varInfo[i].levs == 0 ? 1 : meta.varInfo[i].levs;
-
-				if (levels == meta.dims[2])
-				{
-					df.elements[i].SetDims(new List<int> { meta.dims[0], meta.dims[1], meta.dims[2] });
-					df.elements[i].SetFieldType(FieldType.RECTILINEAR);
-					df.elements[i].SetCoords(coords);
-				}
-				else
-				{
-					List<float>[] coords_tmp = new List<float>[4];
-
-					coords_tmp[0] = new List<float>(coords[0]);
-					coords_tmp[1] = new List<float>(coords[1]);
-					coords_tmp[2] = new List<float>();
-					coords_tmp[3] = new List<float>();
-
-					for (int n = 0; n < levels; n++)
-					{
-						coords_tmp[2].Add(coords[2][n]);
-					}
-
-					df.elements[i].SetDims(new List<int> { meta.dims[0], meta.dims[1], levels });
-					df.elements[i].SetFieldType(FieldType.RECTILINEAR);
-					df.elements[i].SetCoords(coords_tmp);
-				}
-
-				df.elements[i].SetSteps(meta.dims[3]);
-				df.elements[i].varName = meta.varInfo[i].description;
-
-				if (useUndef)
-				{
-					df.elements[i].SetUndef(undef);
-				}
-
-				df.elements[i].SetActive(true);
-
-				logicalFields.Add(new LogicalFieldInfo {
-					VarName = meta.varInfo[i].varName,
-					Levels = levels,
-					Description = meta.varInfo[i].description
-				});
-			}
-
-			InitAnimator();
-
-			Debug.Log($"[ReadGrADS] Loading Binary Data: {meta.dataFile}");
-
+			Debug.Log($"[ReadGrADS] Loading Binary Data: {loadedMeta.dataFile}");
+			byte[] binary = null;
 			bool useWebRequest = Application.platform == RuntimePlatform.Android ||
-								 Application.platform == RuntimePlatform.WebGLPlayer ||
-								 meta.dataFile.Contains("://");
+			                     Application.platform == RuntimePlatform.WebGLPlayer ||
+			                     loadedMeta.dataFile.Contains("://");
 
 			if (useWebRequest)
 			{
-				yield return StartCoroutine(FetchBinaryRoutine(meta.dataFile, (data) => { bytedata = data; }));
+				yield return StartCoroutine(FetchBinaryRoutine(loadedMeta.dataFile, data => binary = data));
 			}
 			else
 			{
-				string absolutePath = meta.dataFile;
-
-				if (!Path.IsPathRooted(absolutePath))
-				{
-					absolutePath = Path.Combine(Application.streamingAssetsPath, absolutePath);
-				}
-
+				string absolutePath = Path.IsPathRooted(loadedMeta.dataFile)
+					? loadedMeta.dataFile
+					: Path.Combine(Application.streamingAssetsPath, loadedMeta.dataFile);
 				Task<byte[]> loadTask = Task.Run(() => File.ReadAllBytes(absolutePath));
 				yield return new WaitUntil(() => loadTask.IsCompleted);
+				if (!IsCurrentRequest(source, version)) yield break;
 
-				if (loadTask.Exception != null)
+				if (loadTask.IsFaulted)
 				{
 					Debug.LogError($"[ReadGrADS] Load Error: {loadTask.Exception.InnerException.Message}");
+					yield break;
+				}
+				binary = loadTask.Result;
+			}
+
+			if (!IsCurrentRequest(source, version) || binary == null) yield break;
+			Dataset dataset = CreateDataset(source, loadedMeta, binary);
+			if (dataset == null) yield break;
+
+			Debug.Log("[ReadGrADS] Data loaded. Calculating Global Statistics...");
+			Task statsTask = Task.Run(() => CalculateGlobalStats(dataset));
+			yield return new WaitUntil(() => statsTask.IsCompleted);
+			if (!IsCurrentRequest(source, version)) yield break;
+			if (statsTask.IsFaulted)
+			{
+				Debug.LogError($"[ReadGrADS] Global Stats Error: {statsTask.Exception.InnerException.Message}");
+				yield break;
+			}
+
+			Debug.Log("[ReadGrADS] Statistics ready. Parsing initial step...");
+			int step = Mathf.Clamp(currentStep, 0, Math.Max(loadedMeta.dims[3], 1) - 1);
+			yield return StartCoroutine(SetDataAsync(dataset, step, version));
+		}
+
+		private bool IsCurrentRequest(string source, int version)
+		{
+			return version == requestVersion && source == dataSource;
+		}
+
+		private static Dataset CreateDataset(string source, GrADSMeta meta, byte[] binary)
+		{
+			for (int axis = 0; axis < 3; axis++)
+			{
+				if (meta.dims[axis] <= 0 || meta.coords[axis].Count != meta.dims[axis])
+				{
+					Debug.LogError($"[ReadGrADS] Axis {axis} must contain the declared positive number of coordinates.");
+					return null;
+				}
+			}
+
+			long planePoints = (long)meta.dims[0] * meta.dims[1];
+			long markerBytes = meta.isSequential ? 2L * sizeof(int) : 0L;
+			if (planePoints > (int.MaxValue - markerBytes) / sizeof(float) ||
+			    meta.headerBytes < 0 || meta.headerBytes > binary.Length || meta.varInfo.Count == 0)
+			{
+				Debug.LogError("[ReadGrADS] Invalid grid size, file header, or variable definitions.");
+				return null;
+			}
+
+			int steps = Math.Max(meta.dims[3], 1);
+			long availableStepBytes = (binary.Length - meta.headerBytes) / steps;
+			long planeBytes = planePoints * sizeof(float) + markerBytes;
+			long stepBytes = 0;
+			foreach (VarInfo variable in meta.varInfo)
+			{
+				int levels = variable.levs == 0 ? 1 : variable.levs;
+				if (levels < 1 || levels > meta.dims[2])
+				{
+					Debug.LogError($"[ReadGrADS] Invalid level count for {variable.varName}.");
+					return null;
+				}
+
+				stepBytes += levels * planeBytes;
+				if (stepBytes > availableStepBytes)
+				{
+					Debug.LogError("[ReadGrADS] The binary file does not contain all declared time steps and variable planes.");
+					return null;
+				}
+			}
+
+			var coords = new List<float>[4];
+			for (int axis = 0; axis < 3; axis++)
+				coords[axis] = new List<float>(meta.coords[axis]);
+			coords[3] = new List<float>();
+
+			var elements = new DataElement[meta.varInfo.Count];
+			for (int i = 0; i < elements.Length; i++)
+			{
+				VarInfo variable = meta.varInfo[i];
+				int levels = variable.levs == 0 ? 1 : variable.levs;
+				var element = new DataElement();
+				element.SetDims(meta.dims[0], meta.dims[1], levels);
+				element.SetFieldType(FieldType.RECTILINEAR);
+				if (levels == meta.dims[2])
+				{
+					element.SetCoords(coords);
 				}
 				else
 				{
-					bytedata = loadTask.Result;
+					var variableCoords = new List<float>[] { coords[0], coords[1], coords[2].GetRange(0, levels), coords[3] };
+					element.SetCoords(variableCoords);
 				}
+
+				element.SetSteps(meta.dims[3]);
+				element.varName = variable.description;
+				if (meta.useUndef) element.SetUndef(meta.undef);
+				elements[i] = element;
 			}
 
-			if (bytedata != null)
+			return new Dataset
 			{
-				Debug.Log("[ReadGrADS] Data loaded. Calculating Global Statistics...");
-
-				yield return StartCoroutine(CalculateGlobalStatsCoroutine());
-
-				Debug.Log("[ReadGrADS] Statistics ready. Parsing initial step...");
-
-				int step = currentStep > 0 ? currentStep : 0;
-				currentParsedStep = -1;
-
-				yield return StartCoroutine(SetDataAsync(step));
-			}
+				ctlPath = source,
+				metadata = meta,
+				binary = binary,
+				coords = coords,
+				elements = elements,
+				bytesPerStep = (int)stepBytes
+			};
 		}
 
 		/// <summary>
@@ -532,190 +547,196 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// <summary>
 		/// Iterates through all time steps in the binary data to pre-calculate global minimum and maximum values for consistent color mapping.
 		/// </summary>
-		private IEnumerator CalculateGlobalStatsCoroutine()
+		private void CalculateGlobalStats(Dataset dataset)
 		{
-			DataElement[] elements = df.elements;
+			DataElement[] elements = dataset.elements;
 			int numVars = elements.Length;
-			int numSteps = meta.dims[3] > 0 ? meta.dims[3] : 1;
-			int elementsPerPlane = meta.dims[0] * meta.dims[1];
-			int bytesPerPlane = elementsPerPlane * 4;
-			int fortranMarkerSize = meta.isSequential ? 4 : 0;
-
-			int skipBytesPerStep = 0;
+			int numSteps = Math.Max(dataset.metadata.dims[3], 1);
+			int elementsPerPlane = dataset.metadata.dims[0] * dataset.metadata.dims[1];
+			float[] gMins = new float[numVars];
+			float[] gMaxs = new float[numVars];
+			double[] gSums = new double[numVars];
+			double[] gSumSqs = new double[numVars];
+			long[] gCounts = new long[numVars];
 
 			for (int i = 0; i < numVars; i++)
 			{
-				skipBytesPerStep += (elements[i].size / elementsPerPlane) * (fortranMarkerSize + bytesPerPlane + fortranMarkerSize);
+				gMins[i] = float.MaxValue;
+				gMaxs[i] = float.MinValue;
 			}
 
-			Precision prec = precision;
-			bool bSwap = byteswap;
-			int hBytes = meta.headerBytes;
-
-			Task statsTask = Task.Run(() =>
+			int offset = dataset.metadata.headerBytes;
+			for (int step = 0; step < numSteps; step++)
 			{
-				float[]  gMins   = new float[numVars];
-				float[]  gMaxs   = new float[numVars];
-				double[] gSums   = new double[numVars];
-				double[] gSumSqs = new double[numVars];
-				long[]   gCounts = new long[numVars];
-
 				for (int i = 0; i < numVars; i++)
 				{
-					gMins[i] = float.MaxValue;
-					gMaxs[i] = float.MinValue;
-				}
-
-				for (int step = 0; step < numSteps; step++)
-				{
-					int offset = hBytes + (skipBytesPerStep * step);
-
-					for (int i = 0; i < numVars; i++)
+					for (int z = 0; z < elements[i].dims[2]; z++)
 					{
-						int   levels   = elements[i].size / elementsPerPlane;
-						bool  chkUndef = elements[i].useUndef;
-						float uVal     = elements[i].undef;
-
-						for (int z = 0; z < levels; z++)
-						{
-							offset += fortranMarkerSize;
-							List<float> plane = ParseBinaryToFloatList(bytedata, elementsPerPlane, prec, bSwap, true, offset);
-
-							AccumulateStats(plane, chkUndef, uVal, ref gMins[i], ref gMaxs[i], ref gSums[i], ref gSumSqs[i], ref gCounts[i]);
-
-							offset += bytesPerPlane + fortranMarkerSize;
-						}
+						List<float> plane = ReadPlane(dataset, elementsPerPlane, ref offset);
+						AccumulateStats(plane, elements[i].useUndef, elements[i].undef,
+							ref gMins[i], ref gMaxs[i], ref gSums[i], ref gSumSqs[i], ref gCounts[i]);
 					}
 				}
+			}
 
-				for (int i = 0; i < numVars; i++)
-				{
-					if (gCounts[i] > 0)
-					{
-						elements[i].min = gMins[i];
-						elements[i].max = gMaxs[i];
-						elements[i].average  = (float)(gSums[i] / gCounts[i]);
-						elements[i].variance = (float)((gSumSqs[i] / gCounts[i]) - (elements[i].average * elements[i].average));
-					}
-				}
-			});
-
-			yield return new WaitUntil(() => statsTask.IsCompleted);
-
-			if (statsTask.Exception != null)
+			for (int i = 0; i < numVars; i++)
 			{
-				Debug.LogError($"[ReadGrADS] Global Stats Error: {statsTask.Exception.InnerException?.Message}");
+				if (gCounts[i] > 0)
+				{
+					elements[i].min = gMins[i];
+					elements[i].max = gMaxs[i];
+					elements[i].average = (float)(gSums[i] / gCounts[i]);
+					elements[i].variance = (float)((gSumSqs[i] / gCounts[i]) - (elements[i].average * elements[i].average));
+				}
 			}
 		}
 
-		/// <summary>
-		/// Prepares the module to load and apply data for a specific time step.
-		/// </summary>
 		public override void SetData(int step)
 		{
-			if (bytedata == null || df.elements == null) return;
-			if (step == currentParsedStep) return;
-
-			currentParsedStep = step;
-			StartCoroutine(SetDataAsync(step));
-		}
-
-		/// <summary>
-		/// Asynchronously loads, parses, and applies the data for a specified time step without blocking the main thread.
-		/// </summary>
-		private IEnumerator SetDataAsync(int step)
-		{
-			df.dataLoaded = false;
-
-			int dataLength = 4;
-			int elementsPerPlane = meta.dims[0] * meta.dims[1];
-			int bytesPerPlane = elementsPerPlane * dataLength;
-			int fortranMarkerSize = meta.isSequential ? 4 : 0;
-
-			int skipBytesPerStep = 0;
-
-			for (int i = 0; i < df.elements.Length; i++)
+			Dataset dataset = cachedDataset;
+			if (dataset == null || dataset.ctlPath != dataSource) return;
+			if (df.dataLoaded && step == currentParsedStep)
 			{
-				int levels = df.elements[i].size / elementsPerPlane;
-				skipBytesPerStep += levels * (fortranMarkerSize + bytesPerPlane + fortranMarkerSize);
+				// A return to the displayed step also supersedes an in-flight request.
+				requestVersion++;
+				return;
 			}
 
-			int currentOffset = meta.headerBytes + (skipBytesPerStep * step);
-			List<float>[] parsedValues = new List<float>[df.elements.Length];
+			StartCoroutine(SetDataAsync(dataset, step, ++requestVersion));
+		}
 
-			Task parseTask = Task.Run(() =>
+		private IEnumerator SetDataAsync(Dataset dataset, int step, int version)
+		{
+			if (step < 0 || step >= Math.Max(dataset.metadata.dims[3], 1))
 			{
-				for (int i = 0; i < df.elements.Length; i++)
-				{
-					int levels = df.elements[i].size / elementsPerPlane;
-					List<float> varValues = new List<float>(df.elements[i].size);
-					List<List<float>> planes = new List<List<float>>(levels);
-
-					for (int z = 0; z < levels; z++)
-					{
-						currentOffset += fortranMarkerSize;
-
-						List<float> planeValues = ParseBinaryToFloatList(
-							bytedata,
-							elementsPerPlane,
-							Precision.SINGLE,
-							byteswap,
-							true,
-							currentOffset
-						);
-
-						if (meta.isYRev)
-						{
-							int xSize = meta.dims[0];
-							int ySize = meta.dims[1];
-							List<float> yRevPlane = new List<float>(planeValues.Capacity);
-
-							for (int y = ySize - 1; y >= 0; y--)
-							{
-								int startIndex = y * xSize;
-
-								for (int x = 0; x < xSize; x++)
-								{
-									yRevPlane.Add(planeValues[startIndex + x]);
-								}
-							}
-							planeValues = yRevPlane;
-						}
-
-						planes.Add(planeValues);
-
-						currentOffset += bytesPerPlane;
-						currentOffset += fortranMarkerSize;
-					}
-
-					if (meta.isZRev)
-					{
-						planes.Reverse();
-					}
-
-					for (int p = 0; p < planes.Count; p++)
-					{
-						varValues.AddRange(planes[p]);
-					}
-
-					parsedValues[i] = varValues;
-				}
-			});
-
-			yield return new WaitUntil(() => parseTask.IsCompleted);
-
-			if (parseTask.Exception != null)
-			{
-				Debug.LogError($"[ReadGrADS] Parse Error: {parseTask.Exception.InnerException.Message}");
+				Debug.LogError($"[ReadGrADS] Invalid time step: {step}.");
 				yield break;
 			}
 
-			for (int i = 0; i < df.elements.Length; i++)
+			Task<List<float>[]> parseTask = Task.Run(() => DecodeStep(dataset, step));
+			yield return new WaitUntil(() => parseTask.IsCompleted);
+			if (!IsCurrentRequest(dataset.ctlPath, version)) yield break;
+			if (parseTask.IsFaulted)
 			{
-				df.elements[i].SetValues(parsedValues[i]);
+				Debug.LogError($"[ReadGrADS] Parse Error at step {step}: {parseTask.Exception.InnerException.Message}");
+				yield break;
+			}
+
+			List<float>[] parsedValues = parseTask.Result;
+			var elements = new DataElement[dataset.elements.Length];
+			for (int i = 0; i < elements.Length; i++)
+			{
+				elements[i] = dataset.elements[i].Clone();
+				elements[i].SetValues(parsedValues[i]);
+				elements[i].SetActive(true);
+			}
+
+			df.dataLoaded = false;
+			dataset.elements = elements;
+			df.elements = elements;
+			currentParsedStep = step;
+			if (cachedDataset != dataset)
+			{
+				cachedDataset = dataset;
+				GrADSMeta meta = dataset.metadata;
+				ParsedTimeInfo = meta.timeInfo;
+				useUndef = meta.useUndef;
+				undef = meta.undef;
+				byteswap = meta.byteswap;
+				skipHeader = meta.headerBytes > 0;
+				headerBytes = meta.headerBytes;
+				df.upAxis = upAxis;
+				df.coordinateSystem = DataField.CoordinateSystem.RIGHT_HANDED;
+				isGeometryInitialized = false;
+
+				logicalFields.Clear();
+				for (int i = 0; i < elements.Length; i++)
+				{
+					logicalFields.Add(new LogicalFieldInfo {
+						VarName = meta.varInfo[i].varName,
+						Levels = elements[i].dims[2],
+						Description = meta.varInfo[i].description
+					});
+				}
+
+				InitAnimator();
 			}
 
 			ApplyLoadedData();
+		}
+
+		private List<float>[] DecodeStep(Dataset dataset, int step)
+		{
+			GrADSMeta meta = dataset.metadata;
+			DataElement[] elements = dataset.elements;
+			int xSize = meta.dims[0];
+			int ySize = meta.dims[1];
+			int elementsPerPlane = xSize * ySize;
+			int offset = checked(meta.headerBytes + dataset.bytesPerStep * step);
+			var parsedValues = new List<float>[elements.Length];
+
+			for (int i = 0; i < elements.Length; i++)
+			{
+				int levels = elements[i].dims[2];
+				var planes = new List<List<float>>(levels);
+				for (int z = 0; z < levels; z++)
+				{
+					List<float> plane = ReadPlane(dataset, elementsPerPlane, ref offset);
+					if (meta.isYRev)
+					{
+						var reversed = new List<float>(elementsPerPlane);
+						for (int y = ySize - 1; y >= 0; y--)
+						{
+							int startIndex = y * xSize;
+							for (int x = 0; x < xSize; x++)
+								reversed.Add(plane[startIndex + x]);
+						}
+						plane = reversed;
+					}
+					planes.Add(plane);
+				}
+
+				if (meta.isZRev) planes.Reverse();
+
+				var values = new List<float>(elements[i].size);
+				foreach (var plane in planes) values.AddRange(plane);
+				if (values.Count != elements[i].size)
+					throw new InvalidDataException($"Variable {meta.varInfo[i].varName} has an incomplete value array.");
+
+				parsedValues[i] = values;
+			}
+
+			return parsedValues;
+		}
+
+		private List<float> ReadPlane(Dataset dataset, int count, ref int offset)
+		{
+			int payloadBytes = count * sizeof(float);
+			bool sequential = dataset.metadata.isSequential;
+			int markerBytes = sequential ? sizeof(int) : 0;
+			int recordBytes = payloadBytes + 2 * markerBytes;
+			if (offset < 0 || recordBytes > dataset.binary.Length - offset)
+				throw new InvalidDataException($"Incomplete plane at byte {offset}.");
+
+			if (sequential &&
+			    (ReadRecordMarker(dataset, offset) != payloadBytes ||
+			     ReadRecordMarker(dataset, offset + markerBytes + payloadBytes) != payloadBytes))
+				throw new InvalidDataException($"Invalid record markers at byte {offset}.");
+
+			List<float> plane = ParseBinaryToFloatList(
+				dataset.binary, count, Precision.SINGLE, dataset.metadata.byteswap, true, offset + markerBytes);
+			if (plane == null || plane.Count != count)
+				throw new InvalidDataException($"Expected {count} values in the plane at byte {offset}.");
+
+			offset += recordBytes;
+			return plane;
+		}
+
+		private static int ReadRecordMarker(Dataset dataset, int offset)
+		{
+			return dataset.metadata.byteswap
+				? BinaryPrimitives.ReadInt32BigEndian(dataset.binary.AsSpan(offset, sizeof(int)))
+				: BitConverter.ToInt32(dataset.binary, offset);
 		}
 
 		/// <summary>
@@ -724,6 +745,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		private void CalcOffsets()
 		{
+			GrADSMeta meta = cachedDataset.metadata;
+			List<float>[] coords = cachedDataset.coords;
 			float[] axis_min   = new float[3];
 			float[] axis_max   = new float[3];
 			float[] axis_width = new float[3];
