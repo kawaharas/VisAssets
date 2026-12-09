@@ -399,22 +399,15 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			coords = new List<float>[4];
 			for (int i = 0; i < 3; i++)
 			{
+				if (meta.coords[i].Count < meta.dims[i])
+				{
+					Debug.LogError($"[ReadGrADS] Axis {i} contains fewer coordinates than its declared dimension.");
+					yield break;
+				}
 				coords[i] = new List<float>(meta.coords[i]);
 			}
 
 			coords[3] = new List<float>();
-			for (int k = 0; k < meta.dims[2]; k++)
-			{
-				for (int j = 0; j < meta.dims[1]; j++)
-				{
-					for (int i = 0; i < meta.dims[0]; i++)
-					{
-						coords[3].Add(coords[0][i]);
-						coords[3].Add(coords[1][j]);
-						coords[3].Add(coords[2][k]);
-					}
-				}
-			}
 
 			df.CreateElements(meta.varInfo.Count);
 			df.upAxis = this.upAxis;
@@ -443,19 +436,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					for (int n = 0; n < levels; n++)
 					{
 						coords_tmp[2].Add(coords[2][n]);
-					}
-
-					for (int z = 0; z < levels; z++)
-					{
-						for (int y = 0; y < meta.dims[1]; y++)
-						{
-							for (int x = 0; x < meta.dims[0]; x++)
-							{
-								coords_tmp[3].Add(coords[0][x]);
-								coords_tmp[3].Add(coords[1][y]);
-								coords_tmp[3].Add(coords_tmp[2][z]);
-							}
-						}
 					}
 
 					df.elements[i].SetDims(new List<int> { meta.dims[0], meta.dims[1], levels });
