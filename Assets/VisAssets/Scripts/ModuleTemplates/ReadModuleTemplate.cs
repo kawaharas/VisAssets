@@ -603,6 +603,13 @@ namespace VisAssets
 		/// </summary>
 		protected virtual void ApplyLoadedData()
 		{
+			PrepareLoadedData();
+			SetParentChangedIntoAllChildren();
+		}
+
+		// Apply the existing geometry and loaded state before sending a commit notification.
+		protected void PrepareLoadedData()
+		{
 			df.dataLoaded = true;
 
 			if (centering)
@@ -611,8 +618,6 @@ namespace VisAssets
 			}
 
 			SetCoordinateSystem();
-
-			SetParentChangedIntoAllChildren();
 		}
 
 		/// <summary>

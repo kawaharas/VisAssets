@@ -1,10 +1,10 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -15,6 +15,7 @@ using UnityEditor;
 namespace VisAssets.SciVis.Structured.DataLoader
 {
 	using FieldType = DataElement.FieldType;
+	using ModuleState = Activation.ModuleState;
 
 	/// <summary>
 	/// Represents a single metadata entry (Tag and Value) extracted from a DICOM file.
@@ -44,6 +45,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		public int InstanceNumber { get; private set; } = 0;
 
 		private Encoding currentEncoding;
+		private int samplesPerPixel = 1;
 
 		/// <summary>
 		/// Parses the raw byte array of a DICOM file, extracting metadata and pixel data.
@@ -143,8 +145,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					else if (group == 0x0028 && element == 0x0008)
 					{
 						string depthStr = Encoding.ASCII.GetString(reader.ReadBytes((int)length)).Trim('\0', ' ');
-						int.TryParse(depthStr, out int depth);
-						Depth = depth > 0 ? depth : 1;
+						if (!int.TryParse(depthStr, out int depth) || depth != 1)
+							throw new InvalidDataException("Only single-frame DICOM images are supported.");
+					}
+					else if (group == 0x0028 && element == 0x0002)
+					{
+						samplesPerPixel = ReadAsInt(reader, length);
 					}
 					else if (group == 0x0028 && element == 0x0010)
 					{
@@ -330,7 +336,22 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		private void ExtractImageData(BinaryReader reader, long length)
 		{
-			if (Width == 0 || Height == 0) return;
+			if (Width <= 0 || Height <= 0)
+				throw new InvalidDataException("DICOM image dimensions must be positive.");
+
+			if (MetaData.TryGetValue("0002,0010", out string transferSyntax) &&
+			    transferSyntax != "1.2.840.10008.1.2" && transferSyntax != "1.2.840.10008.1.2.1")
+				throw new InvalidDataException($"Unsupported DICOM transfer syntax: {transferSyntax}.");
+
+			if (samplesPerPixel != 1 || (BitsAllocated != 8 && BitsAllocated != 16) ||
+			    (PixelRepresentation != 0 && PixelRepresentation != 1) || (BitsAllocated == 8 && PixelRepresentation != 0))
+				throw new InvalidDataException("Unsupported DICOM pixel format. Expected unsigned 8-bit or signed/unsigned 16-bit samples.");
+
+			long pixelCount = checked((long)Width * Height);
+			long pixelBytes = checked(pixelCount * (BitsAllocated / 8));
+			long paddedBytes = pixelBytes + (pixelBytes & 1L);
+			if (pixelCount > int.MaxValue || length != paddedBytes || length > reader.BaseStream.Length - reader.BaseStream.Position)
+				throw new InvalidDataException("DICOM Pixel Data length does not match the declared image dimensions and format.");
 
 			ImageData3D = new float[Width, Height, Depth];
 
@@ -411,6 +432,19 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		public List<DicomMetaEntry> metaDataList = new List<DicomMetaEntry>();
 
+		private int requestVersion;
+		private string committedSource;
+		private string committedSeries;
+		private string[] committedSlices;
+
+		private struct LoadedSlice
+		{
+			public string path;
+			public DicomData data;
+		}
+
+		protected override bool NotifyOnDataCommitOnly => true;
+
 #if UNITY_EDITOR
 		/// <summary>
 		/// Resets the component to its default values and applies component reordering.
@@ -445,134 +479,207 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		public override int BodyFunc()
 		{
+			int version = Interlocked.Increment(ref requestVersion);
 			if (string.IsNullOrEmpty(dataSource)) return 0;
 
-			StartCoroutine(LoadFolderRoutine());
+			StartCoroutine(LoadFolderRoutine(dataSource, version));
 			
 			return 1; 
+		}
+
+		private void OnDisable()
+		{
+			Interlocked.Increment(ref requestVersion);
+		}
+
+		private bool IsCurrentRequest(string source, int version)
+		{
+			return version == requestVersion && source == dataSource;
 		}
 
 		/// <summary>
 		/// Coroutine that orchestrates the directory scanning, parallel DICOM parsing, and volume construction.
 		/// </summary>
-		private IEnumerator LoadFolderRoutine()
+		private IEnumerator LoadFolderRoutine(string source, int version)
 		{
-			List<DicomData> loadedDicomList = new List<DicomData>();
+			string encoding = fallbackEncoding;
+			bool hasUndef = useUndef;
+			float undefValue = undef;
+			DataField.UpAxis axis = upAxis;
 
 			// Dynamically fetch all files in the target directory (supports both standard IO and Android JNI)
-			List<string> files = GetFilesInDirectory(dataSource);
+			List<string> files;
+			try
+			{
+				files = GetFilesInDirectory(source);
+			}
+			catch (Exception ex)
+			{
+				Debug.LogError($"[ReadDICOM] Failed to list {source}: {ex.Message}");
+				yield break;
+			}
 
 			if (files.Count == 0)
 			{
-				Debug.LogWarning($"[ReadDICOM] No files found in the specified directory: {dataSource}");
+				Debug.LogWarning($"[ReadDICOM] No files found in the specified directory: {source}");
 				yield break;
 			}
 
 			bool useWebRequest = Application.platform == RuntimePlatform.Android || 
 								 Application.platform == RuntimePlatform.WebGLPlayer || 
-								 dataSource.Contains("://");
+								 source.Contains("://");
+			var slices = new LoadedSlice[files.Count];
 
 			if (useWebRequest)
 			{
 				// Sequentially download and parse files via WebRequest for web and mobile architectures
-				foreach (var file in files)
+				for (int i = 0; i < files.Count; i++)
 				{
+					string file = files[i];
 					byte[] rawBytes = null;
 
 					yield return StartCoroutine(FetchBinaryRoutine(file, (data) => { rawBytes = data; }));
+					if (!IsCurrentRequest(source, version)) yield break;
 
-					if (rawBytes != null)
+					try
 					{
-						DicomData dicom = new DicomData();
-						if (dicom.Parse(rawBytes, fallbackEncoding))
-						{
-							loadedDicomList.Add(dicom);
-						}
+						slices[i] = DecodeSlice(file, rawBytes, encoding);
+					}
+					catch (Exception ex)
+					{
+						Debug.LogError($"[ReadDICOM] Failed to load file ({file}): {ex.Message}");
+						yield break;
 					}
 				}
 			}
 			else
 			{
-				// High-performance parallel parsing for PC/Mac utilizing Task.Run and ConcurrentBag
+				// Keep the existing desktop parallel load and retain one result per input file.
 				Task loadTask = Task.Run(() =>
 				{
-					var tempBag = new ConcurrentBag<DicomData>();
-
-					Parallel.ForEach(files, filePath =>
+					Parallel.For(0, files.Count, (i, state) =>
 					{
+						if (version != Volatile.Read(ref requestVersion))
+						{
+							state.Stop();
+							return;
+						}
+
+						string file = files[i];
 						try
 						{
-							// filePath is already an absolute path returned from GetFilesInDirectory
-							byte[] rawBytes = File.ReadAllBytes(filePath);
-							DicomData dicom = new DicomData();
-							if (dicom.Parse(rawBytes, fallbackEncoding))
-							{
-								tempBag.Add(dicom);
-							}
+							slices[i] = DecodeSlice(file, File.ReadAllBytes(file), encoding);
 						}
-						catch (Exception ex) 
+						catch (Exception ex)
 						{
-							Debug.LogError($"[ReadDICOM] Failed to load file ({filePath}): {ex.Message}");
+							throw new InvalidDataException($"Failed to load file ({file}): {ex.Message}", ex);
 						}
 					});
-
-					loadedDicomList = tempBag.ToList();
 				});
 
 				yield return new WaitUntil(() => loadTask.IsCompleted);
+				if (!IsCurrentRequest(source, version) || loadTask.IsCanceled) yield break;
 
 				if (loadTask.IsFaulted)
 				{
-					Debug.LogError($"[ReadDICOM] An error occurred while loading files: {loadTask.Exception}");
+					Debug.LogError($"[ReadDICOM] {loadTask.Exception.GetBaseException().Message}");
 					yield break;
 				}
 			}
 
-			if (loadedDicomList == null || loadedDicomList.Count == 0)
+			DataElement[] candidate;
+			List<DicomMetaEntry> metadata;
+			string series;
+			string[] sliceIdentifiers;
+			try
 			{
-				Debug.LogWarning("[ReadDICOM] No valid DICOM files could be loaded or parsed.");
+				Array.Sort(slices, (a, b) =>
+				{
+					int order = a.data.InstanceNumber.CompareTo(b.data.InstanceNumber);
+					return order != 0 ? order : StringComparer.Ordinal.Compare(a.path, b.path);
+				});
+				ValidateSlices(slices, out series, out sliceIdentifiers);
+				candidate = new[] { CreateCandidate(slices, hasUndef, undefValue) };
+				metadata = slices[0].data.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
+			}
+			catch (Exception ex)
+			{
+				Debug.LogError($"[ReadDICOM] Failed to build volume: {ex.Message}");
 				yield break;
 			}
 
-			// Sort slices accurately by DICOM Instance Number
-			loadedDicomList.Sort((a, b) => a.InstanceNumber.CompareTo(b.InstanceNumber));
+			Array.Clear(slices, 0, slices.Length);
+			bool statsSucceeded = false;
+			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
+			if (!statsSucceeded || !IsCurrentRequest(source, version)) yield break;
 
-			// Extract common metadata for the inspector
-			metaDataList.Clear();
-			if (loadedDicomList[0].MetaData != null)
-			{
-				foreach (var kvp in loadedDicomList[0].MetaData)
-				{
-					metaDataList.Add(new DicomMetaEntry { Tag = kvp.Key, Value = kvp.Value });
-				}
-			}
-
-			SetupDataFieldElements(loadedDicomList);
-
-			yield return StartCoroutine(CalcStatsForCurrentElementsRoutine());
-
-			ApplyLoadedData();
+			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis);
 		}
 
-		/// <summary>
-		/// Flattens the 2D slices into a unified 3D volume, generates coordinates, and assigns them to the DataField.
-		/// </summary>
-		private void SetupDataFieldElements(List<DicomData> loadedDicomList)
+		private static LoadedSlice DecodeSlice(string path, byte[] bytes, string encoding)
 		{
-			int width  = loadedDicomList[0].Width;
-			int height = loadedDicomList[0].Height;
-			int depth  = loadedDicomList.Count;
+			var data = new DicomData();
+			if (!data.Parse(bytes, encoding)) throw new InvalidDataException("Missing or invalid DICOM image data.");
+			return new LoadedSlice { path = path, data = data };
+		}
 
-			float spacingX = loadedDicomList[0].PixelSpacingX  > 0 ? loadedDicomList[0].PixelSpacingX  : 1.0f;
-			float spacingY = loadedDicomList[0].PixelSpacingY  > 0 ? loadedDicomList[0].PixelSpacingY  : 1.0f;
-			float spacingZ = loadedDicomList[0].SliceThickness > 0 ? loadedDicomList[0].SliceThickness : 1.0f;
+		private static void ValidateSlices(LoadedSlice[] slices, out string series, out string[] identifiers)
+		{
+			series = null;
+			identifiers = new string[slices.Length];
+			var sopInstances = new HashSet<string>(StringComparer.Ordinal);
+			var first = slices[0].data;
+			for (int i = 0; i < slices.Length; i++)
+			{
+				var slice = slices[i].data;
+				var pixels = slice.ImageData3D;
+				if (slice.Width != first.Width || slice.Height != first.Height || pixels == null ||
+				    pixels.GetLength(0) != slice.Width || pixels.GetLength(1) != slice.Height || pixels.GetLength(2) != 1)
+					throw new InvalidDataException($"Inconsistent slice dimensions in {slices[i].path}.");
 
-			float[] volumeValues = new float[width * height * depth];
+				if (slice.BitsAllocated != first.BitsAllocated || slice.PixelRepresentation != first.PixelRepresentation)
+					throw new InvalidDataException($"Inconsistent pixel format in {slices[i].path}.");
+
+				if (slice.MetaData.TryGetValue("0020,000E", out string seriesUid) && !string.IsNullOrEmpty(seriesUid))
+				{
+					if (series != null && series != seriesUid)
+						throw new InvalidDataException($"Multiple DICOM series in the folder ({slices[i].path}).");
+					series = seriesUid;
+				}
+
+				if (slice.MetaData.TryGetValue("0008,0018", out string sopUid) && !string.IsNullOrEmpty(sopUid))
+				{
+					if (!sopInstances.Add(sopUid))
+						throw new InvalidDataException($"Duplicate DICOM image ({slices[i].path}).");
+					identifiers[i] = sopUid;
+				}
+				else
+				{
+					identifiers[i] = slices[i].path;
+				}
+			}
+		}
+
+		private static DataElement CreateCandidate(LoadedSlice[] slices, bool hasUndef, float undefValue)
+		{
+			var first = slices[0].data;
+			int width  = first.Width;
+			int height = first.Height;
+			int depth  = slices.Length;
+
+			float spacingX = first.PixelSpacingX  > 0 ? first.PixelSpacingX  : 1.0f;
+			float spacingY = first.PixelSpacingY  > 0 ? first.PixelSpacingY  : 1.0f;
+			float spacingZ = first.SliceThickness > 0 ? first.SliceThickness : 1.0f;
+			if (float.IsInfinity(width * spacingX) || float.IsInfinity(height * spacingY) || float.IsInfinity(depth * spacingZ))
+				throw new InvalidDataException("DICOM grid extent is not finite.");
+
+			int pointCount = checked((int)((long)width * height * depth));
+			float[] volumeValues = new float[pointCount];
 			int index = 0;
 
 			for (int z = 0; z < depth; z++)
 			{
-				var sliceData = loadedDicomList[z];
+				var sliceData = slices[z].data;
 
 				for (int y = height - 1; y >= 0; y--)
 				{
@@ -584,12 +691,6 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 
-			int vlen = 1; 
-			df.CreateElements(vlen);
-			df.upAxis = this.upAxis;
-
-			List<int> dims = new List<int> { width, height, depth };
-			
 			List<float>[] coords = new List<float>[4];
 
 			for (int i = 0; i < 4; i++)
@@ -612,19 +713,75 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				coords[2].Add(k * spacingZ);
 			}
 
-			for (int i = 0; i < vlen; i++)
+			var element = new DataElement();
+			element.SetDims(width, height, depth);
+			element.SetFieldType(FieldType.RECTILINEAR);
+			element.SetCoords(coords);
+			if (hasUndef) element.SetUndef(undefValue);
+			element.SetValues(volumeValues);
+			element.SetVarName("CT_Density");
+			return element;
+		}
+
+		private void CommitVolume(string source, string series, string[] sliceIdentifiers, DataElement[] candidate,
+		                          List<DicomMetaEntry> metadata, DataField.UpAxis axis)
+		{
+			var oldElements = df.elements;
+			var oldAxis = df.upAxis;
+			var oldOffset = df.offset;
+			bool wasLoaded = df.dataLoaded;
+			var oldRotation = transform.rotation;
+			var oldScale = transform.localScale;
+			var childPositions = new List<(Transform child, Vector3 position)>();
+			ModuleState change = ModuleState.PARAMETER_CHANGED;
+
+			try
 			{
-				df.elements[i].SetDims(dims);
-				df.elements[i].SetFieldType(FieldType.RECTILINEAR);
-				df.elements[i].SetCoords(coords);
-				
-				if (useUndef) df.elements[i].SetUndef(undef);
-				
-				df.elements[i].SetValues(volumeValues); 
-				
-				df.elements[i].SetVarName("CT_Density");
-				df.elements[i].SetActive(true);
+				if (committedSlices != null && (source != committedSource || series != committedSeries ||
+				    !sliceIdentifiers.SequenceEqual(committedSlices) || !SameGrid(oldElements[0], candidate[0])))
+					change = ModuleState.DATAFIELD_CHANGED;
+
+				if (centering)
+				{
+					foreach (Transform child in transform) childPositions.Add((child, child.localPosition));
+				}
+
+				candidate[0].SetActive(true);
+				df.elements = candidate;
+				df.upAxis = axis;
+				PrepareLoadedData();
 			}
+			catch (Exception ex)
+			{
+				df.elements = oldElements;
+				df.upAxis = oldAxis;
+				df.offset = oldOffset;
+				df.dataLoaded = wasLoaded;
+				transform.rotation = oldRotation;
+				transform.localScale = oldScale;
+				foreach (var entry in childPositions)
+				{
+					if (entry.child != null) entry.child.localPosition = entry.position;
+				}
+				Debug.LogError($"[ReadDICOM] Failed to publish volume: {ex.Message}");
+				return;
+			}
+
+			metaDataList = metadata;
+			committedSource = source;
+			committedSeries = series;
+			committedSlices = sliceIdentifiers;
+			SetParentChangedIntoAllChildren(change);
+		}
+
+		private static bool SameGrid(DataElement previous, DataElement candidate)
+		{
+			if (previous == null || !previous.dims.SequenceEqual(candidate.dims)) return false;
+			for (int axis = 0; axis < 3; axis++)
+			{
+				if (!previous.coords[axis].SequenceEqual(candidate.coords[axis])) return false;
+			}
+			return true;
 		}
 	}
 }
