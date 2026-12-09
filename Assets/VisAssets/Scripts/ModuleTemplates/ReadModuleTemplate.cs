@@ -617,18 +617,7 @@ namespace VisAssets
 		/// </summary>
 		public void SetParentChangedIntoAllChildren()
 		{
-			int child_num = this.gameObject.transform.childCount;
-
-			for (int i = 0; i < child_num; i++)
-			{
-				Transform child = this.gameObject.transform.GetChild(i);
-
-				if (child.GetComponent<Activation>())
-				{
-					Activation c = child.GetComponent<Activation>();
-					c.SetParentChanged(ModuleState.PARAMETER_CHANGED);
-				}
-			}
+			SetParentChangedIntoAllChildren(ModuleState.PARAMETER_CHANGED);
 		}
 
 		/// <summary>

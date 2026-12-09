@@ -349,7 +349,7 @@ namespace VisAssets.SciVis.Structured.ParticleTracer
 		public override int BodyFunc()
 		{
 			// The mapper has already reset for a parent change and clears that flag after BodyFunc.
-			if (activation == null || activation.GetParentChanged() != ModuleState.PARAMETER_CHANGED)
+			if (activation == null || !IsParentChange(activation.GetParentChanged()))
 				ReSetParameters();
 
 			return 1;

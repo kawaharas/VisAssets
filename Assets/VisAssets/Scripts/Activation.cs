@@ -63,7 +63,21 @@ namespace VisAssets
 
 		public void SetParentChanged(ModuleState moduleState)
 		{
+			int priority = GetParentChangePriority(moduleState);
+			if (priority > 0 && priority < GetParentChangePriority(parent_changed)) return;
+
 			parent_changed = moduleState;
+		}
+
+		internal static int GetParentChangePriority(ModuleState moduleState)
+		{
+			switch (moduleState)
+			{
+				case ModuleState.DATAFIELD_CHANGED: return 3;
+				case ModuleState.TIMESTEP_CHANGED:  return 2;
+				case ModuleState.PARAMETER_CHANGED: return 1;
+				default:                            return 0;
+			}
 		}
 
 		public ModuleState GetParentChanged()

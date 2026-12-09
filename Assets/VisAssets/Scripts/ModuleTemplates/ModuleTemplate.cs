@@ -9,6 +9,8 @@ using UnityEditor;
 
 namespace VisAssets
 {
+	using ModuleState = Activation.ModuleState;
+
 #if UNITY_EDITOR
 	[CustomEditor(typeof(ModuleTemplate), true)]
 	public class ModuleTemplateEditor : Editor
@@ -207,6 +209,39 @@ namespace VisAssets
 					}
 				}
 			}
+		}
+
+		protected static bool IsParentChange(ModuleState change)
+		{
+			return Activation.GetParentChangePriority(change) > 0;
+		}
+
+		protected bool PrepareParentChange(ModuleState change)
+		{
+			if (change == ModuleState.DATAFIELD_CHANGED) OnDataFieldChanged();
+
+			return IsParentChange(change);
+		}
+
+		// Reset dataset-specific state before the caller runs its usual ReSetParameters().
+		protected virtual void OnDataFieldChanged()
+		{
+		}
+
+		protected void SetParentChangedIntoAllChildren(ModuleState change)
+		{
+			for (int i = 0; i < transform.childCount; i++)
+			{
+				var childActivation = transform.GetChild(i).GetComponent<Activation>();
+				if (childActivation) childActivation.SetParentChanged(change);
+			}
+		}
+
+		protected static void ClearProcessedParentChange(Activation activation, ModuleState processedChange)
+		{
+			// A callback may have queued a different notification during this update.
+			if (activation.GetParentChanged() == processedChange)
+				activation.SetParentChanged(ModuleState.UNCHANGED);
 		}
 
 		public void ResetUICore()

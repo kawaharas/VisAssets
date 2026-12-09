@@ -176,7 +176,7 @@ namespace VisAssets
 					SetParameters();
 				}
 
-				if (parentupdate == ModuleState.PARAMETER_CHANGED)
+				if (PrepareParentChange(parentupdate))
 				{
 					ReSetParameters();
 
@@ -191,7 +191,7 @@ namespace VisAssets
 				}
 
 				activation.SetParameterChanged(ModuleState.UNCHANGED);
-				activation.SetParentChanged(ModuleState.UNCHANGED);
+				ClearProcessedParentChange(activation, parentupdate);
 			}
 
 			IdleFunc();
