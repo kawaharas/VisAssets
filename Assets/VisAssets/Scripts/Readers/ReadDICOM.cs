@@ -472,6 +472,14 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		public List<DicomMetaEntry> metaDataList = new List<DicomMetaEntry>();
 
+		private const long MiB = 1L << 20;
+		private const long MaxContiguousValueBytes = 512 * MiB;
+		private const long MaxAndroidVolumeBytes = 2048 * MiB;
+		private const long UnknownMemoryBudgetBytes = 1024 * MiB;
+
+		// Allows both storage paths to be exercised without adding an Inspector option.
+		internal long ContiguousValueLimitBytes { get; set; } = MaxContiguousValueBytes;
+
 		private int requestVersion;
 		private string committedSource;
 		private string committedSeries;
@@ -484,6 +492,42 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			public long fileLength;
 			public DateTime lastWriteTime;
 			public byte[] contentHash;
+		}
+
+		private sealed class VolumeValues
+		{
+			private readonly int pointCount;
+			private readonly int sliceSize;
+			private readonly float[] buffer;
+			private readonly LargeFloatArray.Builder builder;
+			private int written;
+
+			internal VolumeValues(int pointCount, int sliceSize, bool segmented)
+			{
+				this.pointCount = pointCount;
+				this.sliceSize = sliceSize;
+				buffer = new float[segmented ? sliceSize : pointCount];
+				if (segmented) builder = new LargeFloatArray.Builder(pointCount);
+			}
+
+			internal void AppendSlice(DicomData slice, Stream stream)
+			{
+				if (written > pointCount - sliceSize)
+					throw new InvalidDataException("Too many DICOM values for the declared volume.");
+
+				slice.DecodeSlice(stream, buffer, builder == null ? written : 0);
+				if (builder != null) builder.Append(buffer);
+				written += sliceSize;
+			}
+
+			internal void SetValues(DataElement element)
+			{
+				if (written != pointCount)
+					throw new InvalidDataException($"Expected {pointCount} DICOM values but decoded {written}.");
+
+				if (builder == null) element.AdoptValues(buffer);
+				else element.SetLargeValues(builder.Build());
+			}
 		}
 
 		protected override bool NotifyOnDataCommitOnly => true;
@@ -641,8 +685,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 
-			float[] volumeValues;
-			int sliceSize;
+			VolumeValues volumeValues;
 			string series;
 			string[] sliceIdentifiers;
 			try
@@ -653,8 +696,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					return order != 0 ? order : StringComparer.Ordinal.Compare(a.path, b.path);
 				});
 				ValidateSlices(slices, out series, out sliceIdentifiers);
-				sliceSize = checked(slices[0].data.Width * slices[0].data.Height);
-				volumeValues = new float[checked(sliceSize * slices.Length)];
+				volumeValues = AllocateVolumeValues(slices, useWebRequest);
 			}
 			catch (Exception ex)
 			{
@@ -680,7 +722,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 								throw new InvalidDataException("DICOM file changed between header and pixel reads.");
 						}
 						using (var stream = new MemoryStream(rawBytes, false))
-							slice.data.DecodeSlice(stream, volumeValues, z * sliceSize);
+							volumeValues.AppendSlice(slice.data, stream);
 					}
 					catch (Exception ex)
 					{
@@ -701,7 +743,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						using (var stream = File.OpenRead(slice.path))
 						{
 							ValidateFileStamp(slice, stream);
-							slice.data.DecodeSlice(stream, volumeValues, z * sliceSize);
+							volumeValues.AppendSlice(slice.data, stream);
 							ValidateFileStamp(slice, stream);
 						}
 					}
@@ -728,11 +770,56 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				yield break;
 			}
 
+			volumeValues = null;
 			bool statsSucceeded = false;
 			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
 			if (!statsSucceeded || !IsCurrentRequest(source, version)) yield break;
 
 			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis);
+		}
+
+		private VolumeValues AllocateVolumeValues(LoadedSlice[] slices, bool useWebRequest)
+		{
+			var first = slices[0].data;
+			long sliceSize = checked((long)first.Width * first.Height);
+			long pointCount = checked(sliceSize * slices.Length);
+			if (pointCount <= 0 || pointCount > int.MaxValue)
+				throw new InvalidDataException($"DICOM volume has {pointCount} points, outside the supported Int32 range.");
+
+			long budget = GetVolumeBudgetBytes(Application.platform == RuntimePlatform.Android, SystemInfo.systemMemorySize);
+			long contiguousLimit = Math.Min(Math.Min(ContiguousValueLimitBytes, MaxContiguousValueBytes), budget / 2);
+			long valueBytes = checked(pointCount * sizeof(float));
+			bool segmented = valueBytes > contiguousLimit;
+			long sliceBytes = checked(sliceSize * sizeof(float));
+			if (segmented && sliceBytes > MaxContiguousValueBytes)
+				throw new InvalidDataException($"DICOM slice requires a contiguous {sliceBytes / MiB} MiB decode buffer.");
+
+			long chunkCount = checked((pointCount + LargeFloatArray.ChunkLength - 1L) / LargeFloatArray.ChunkLength);
+			// Allow for chunk headers and references, and for the fetched native/managed file copies.
+			long scratchBytes = segmented ? checked(sliceBytes + chunkCount * (32L + IntPtr.Size)) : 0;
+			if (useWebRequest) scratchBytes = checked(scratchBytes + 2L * slices.Max(slice => slice.fileLength));
+
+			long publishedBytes = 0;
+			if (df.elements != null)
+			{
+				foreach (var element in df.elements)
+					publishedBytes = checked(publishedBytes + (long)(element?.ValueCount ?? 0) * sizeof(float));
+			}
+
+			long requiredBytes = checked(publishedBytes + valueBytes + scratchBytes);
+			if (requiredBytes > budget)
+				throw new InvalidDataException($"DICOM load needs about {requiredBytes / (double)MiB:F1} MiB including the previous volume; the reader budget is {budget / MiB} MiB.");
+
+			return new VolumeValues((int)pointCount, (int)sliceSize, segmented);
+		}
+
+		private static long GetVolumeBudgetBytes(bool android, int reportedMemoryMiB)
+		{
+			if (reportedMemoryMiB <= 0) return UnknownMemoryBudgetBytes;
+
+			long memory = checked(reportedMemoryMiB * MiB);
+			// Leave headroom for Unity, the OS and downstream rendering allocations.
+			return android ? Math.Min(MaxAndroidVolumeBytes, memory / 3) : memory - memory / 4;
 		}
 
 		private static LoadedSlice ReadHeader(string path, Stream stream, string encoding)
@@ -790,7 +877,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 		}
 
-		private static DataElement CreateCandidate(LoadedSlice[] slices, float[] volumeValues, bool hasUndef, float undefValue)
+		private static DataElement CreateCandidate(LoadedSlice[] slices, VolumeValues volumeValues, bool hasUndef, float undefValue)
 		{
 			var first = slices[0].data;
 			int width  = first.Width;
@@ -830,7 +917,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			element.SetFieldType(FieldType.RECTILINEAR);
 			element.SetCoords(coords);
 			if (hasUndef) element.SetUndef(undefValue);
-			element.AdoptValues(volumeValues);
+			volumeValues.SetValues(element);
 			element.SetVarName("CT_Density");
 			return element;
 		}
