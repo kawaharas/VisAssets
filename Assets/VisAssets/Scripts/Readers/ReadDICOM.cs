@@ -701,7 +701,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 
 			VolumeValues volumeValues;
-			LoadedSlice[] sampledSlices = slices;
+			int[] sliceIndices;
 			string series;
 			string[] sliceIdentifiers;
 			try
@@ -712,12 +712,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					return order != 0 ? order : StringComparer.Ordinal.Compare(a.path, b.path);
 				});
 				ValidateSlices(slices, out series, out sliceIdentifiers);
-				if (zStep > 1)
-				{
-					sampledSlices = new LoadedSlice[1 + (slices.Length - 1) / zStep];
-					for (int z = 0; z < sampledSlices.Length; z++) sampledSlices[z] = slices[z * zStep];
-				}
-				volumeValues = AllocateVolumeValues(sampledSlices, useWebRequest);
+				sliceIndices = GetSampledSliceIndices(slices.Length, zStep);
+				volumeValues = AllocateVolumeValues(slices, sliceIndices, useWebRequest);
 			}
 			catch (Exception ex)
 			{
@@ -727,9 +723,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			if (useWebRequest)
 			{
-				for (int z = 0; z < sampledSlices.Length; z++)
+				foreach (int sliceIndex in sliceIndices)
 				{
-					var slice = sampledSlices[z];
+					var slice = slices[sliceIndex];
 					byte[] rawBytes = null;
 					yield return StartCoroutine(FetchBinaryRoutine(slice.path, data => rawBytes = data));
 					if (!IsCurrentRequest(source, version)) yield break;
@@ -756,11 +752,11 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			{
 				Task decodeTask = Task.Run(() =>
 				{
-					for (int z = 0; z < sampledSlices.Length; z++)
+					foreach (int sliceIndex in sliceIndices)
 					{
 						if (version != Volatile.Read(ref requestVersion)) return;
 
-						var slice = sampledSlices[z];
+						var slice = slices[sliceIndex];
 						using (var stream = File.OpenRead(slice.path))
 						{
 							ValidateFileStamp(slice, stream);
@@ -782,8 +778,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			List<DicomMetaEntry> metadata;
 			try
 			{
-				candidate = new[] { CreateCandidate(sampledSlices, volumeValues, hasUndef, undefValue, zStep) };
-				metadata = sampledSlices[0].data.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
+				var first = slices[sliceIndices[0]].data;
+				candidate = new[] { CreateCandidate(first, sliceIndices, volumeValues, hasUndef, undefValue) };
+				metadata = first.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
 			}
 			catch (Exception ex)
 			{
@@ -799,11 +796,22 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis, zStep);
 		}
 
-		private VolumeValues AllocateVolumeValues(LoadedSlice[] slices, bool useWebRequest)
+		private static int[] GetSampledSliceIndices(int inputDepth, int step)
 		{
-			var first = slices[0].data;
+			int last = inputDepth - 1;
+			int regularCount = 1 + last / step;
+			int outputDepth = last % step == 0 ? regularCount : regularCount + 1;
+			var indices = new int[outputDepth];
+			for (int z = 0; z < regularCount; z++) indices[z] = z * step;
+			indices[outputDepth - 1] = last;
+			return indices;
+		}
+
+		private VolumeValues AllocateVolumeValues(LoadedSlice[] slices, int[] sliceIndices, bool useWebRequest)
+		{
+			var first = slices[sliceIndices[0]].data;
 			long sliceSize = checked((long)first.Width * first.Height);
-			long pointCount = checked(sliceSize * slices.Length);
+			long pointCount = checked(sliceSize * sliceIndices.Length);
 			if (pointCount <= 0 || pointCount > int.MaxValue)
 				throw new InvalidDataException($"DICOM volume has {pointCount} points, outside the supported Int32 range.");
 
@@ -818,7 +826,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			long chunkCount = checked((pointCount + LargeFloatArray.ChunkLength - 1L) / LargeFloatArray.ChunkLength);
 			// Allow for chunk headers and references, and for the fetched native/managed file copies.
 			long scratchBytes = segmented ? checked(sliceBytes + chunkCount * (32L + IntPtr.Size)) : 0;
-			if (useWebRequest) scratchBytes = checked(scratchBytes + 2L * slices.Max(slice => slice.fileLength));
+			if (useWebRequest) scratchBytes = checked(scratchBytes + 2L * sliceIndices.Max(index => slices[index].fileLength));
 
 			long publishedBytes = 0;
 			if (df.elements != null)
@@ -898,17 +906,16 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 		}
 
-		private static DataElement CreateCandidate(LoadedSlice[] slices, VolumeValues volumeValues, bool hasUndef, float undefValue, int zStep)
+		private static DataElement CreateCandidate(DicomData first, int[] sliceIndices, VolumeValues volumeValues, bool hasUndef, float undefValue)
 		{
-			var first = slices[0].data;
 			int width  = first.Width;
 			int height = first.Height;
-			int depth  = slices.Length;
+			int depth  = sliceIndices.Length;
 
 			float spacingX = first.PixelSpacingX  > 0 ? first.PixelSpacingX  : 1.0f;
 			float spacingY = first.PixelSpacingY  > 0 ? first.PixelSpacingY  : 1.0f;
 			float spacingZ = first.SliceThickness > 0 ? first.SliceThickness : 1.0f;
-			long zExtent = (long)(depth - 1) * zStep + 1;
+			long zExtent = (long)sliceIndices[depth - 1] + 1;
 			if (float.IsInfinity(width * spacingX) || float.IsInfinity(height * spacingY) || float.IsInfinity(zExtent * spacingZ))
 				throw new InvalidDataException("DICOM grid extent is not finite.");
 
@@ -931,7 +938,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			for (int k = 0; k < depth; k++)
 			{
-				coords[2].Add((k * zStep) * spacingZ);
+				coords[2].Add(sliceIndices[k] * spacingZ);
 			}
 
 			var element = new DataElement();
