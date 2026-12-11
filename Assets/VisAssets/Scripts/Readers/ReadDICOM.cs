@@ -94,8 +94,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8, true))
 			{
 				Stream ms = stream;
-				ms.Seek(128, SeekOrigin.Begin);
-				if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "DICM") return false;
+				if (!HasPart10Marker(ms)) return false;
 
 				while (ms.Position < ms.Length)
 				{
@@ -254,6 +253,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				}
 			}
 			return false;
+		}
+
+		/// <summary>
+		/// Checks the marker required by this parser, leaving a matching stream at the first tag.
+		/// </summary>
+		internal static bool HasPart10Marker(Stream stream)
+		{
+			if (stream.Length < 132) return false;
+			stream.Position = 128;
+			return stream.ReadByte() == 'D' && stream.ReadByte() == 'I' &&
+			       stream.ReadByte() == 'C' && stream.ReadByte() == 'M';
 		}
 
 		/// <summary>
@@ -552,9 +562,14 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			Vector3Int steps = reader.LoadSamplingSteps;
 			EditorGUILayout.LabelField("Sampling Step (X/Y/Z)", $"{steps.x} / {steps.y} / {steps.z}");
+			if (reader.LoadHeadersCheckedCount > 0 && state != ReadDICOM.LoadState.ReadingHeaders)
+			{
+				EditorGUILayout.LabelField("Files Checked", $"{reader.LoadHeadersCheckedCount} / {reader.LoadHeaderCandidateCount}");
+				EditorGUILayout.LabelField("DICOM Images / Excluded", $"{reader.LoadDicomImageCount} / {reader.LoadExcludedFileCount}");
+			}
 			if (reader.LoadProgress is float progress)
 			{
-				string units = state == ReadDICOM.LoadState.ReadingHeaders ? "files" : "slices";
+				string units = state == ReadDICOM.LoadState.ReadingHeaders ? "files checked" : "slices";
 				EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(), progress,
 					$"{reader.LoadProcessedCount} / {reader.LoadTotalCount} {units}");
 			}
@@ -585,6 +600,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		public LoadState CurrentLoadState { get; private set; }
 		public int LoadRequestId { get; private set; }
 		public Vector3Int LoadSamplingSteps { get; private set; }
+		public int LoadHeaderCandidateCount { get; private set; }
+		public int LoadHeadersCheckedCount { get; private set; }
+		public int LoadDicomImageCount { get; private set; }
+		public int LoadExcludedFileCount => LoadHeadersCheckedCount - LoadDicomImageCount;
 		public int LoadProcessedCount { get; private set; }
 		public int LoadTotalCount { get; private set; }
 		public float? LoadProgress => LoadTotalCount > 0 ? (float?)LoadProcessedCount / LoadTotalCount : null;
@@ -730,6 +749,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			int version = Interlocked.Increment(ref requestVersion);
 			LoadRequestId = version;
 			LoadSamplingSteps = steps;
+			LoadHeaderCandidateCount = 0;
+			LoadHeadersCheckedCount = 0;
+			LoadDicomImageCount = 0;
 			SetLoadStatus(LoadState.ReadingHeaders);
 			string source = dataSource;
 			if (string.IsNullOrEmpty(source))
@@ -834,9 +856,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				yield break;
 			}
 
+			LoadHeaderCandidateCount = files.Count;
 			if (files.Count == 0)
 			{
-				FailLoad($"No files found in the specified directory: {source}");
+				FailLoad($"No DICOM images found in the specified directory: {source}");
 				yield break;
 			}
 
@@ -844,6 +867,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 								 Application.platform == RuntimePlatform.WebGLPlayer || 
 								 source.Contains("://");
 			var slices = new LoadedSlice[files.Count];
+			int imageCount = 0;
 			SetLoadStatus(LoadState.ReadingHeaders, files.Count);
 
 			if (useWebRequest)
@@ -861,10 +885,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					{
 						if (rawBytes == null) throw new InvalidDataException("Missing DICOM data.");
 						using (var stream = new MemoryStream(rawBytes, false))
-						using (var hash = SHA256.Create())
 						{
-							slices[i] = ReadHeader(file, stream, encoding);
-							slices[i].contentHash = hash.ComputeHash(rawBytes);
+							if (TryReadHeader(file, stream, encoding, out var slice))
+							{
+								using (var hash = SHA256.Create()) slice.contentHash = hash.ComputeHash(rawBytes);
+								slices[imageCount++] = slice;
+							}
 						}
 					}
 					catch (Exception ex)
@@ -872,6 +898,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						FailLoad($"Failed to load file ({file}): {ex.Message}");
 						yield break;
 					}
+					LoadHeadersCheckedCount = i + 1;
+					LoadDicomImageCount = imageCount;
 					ReportLoadedItems(i + 1);
 				}
 			}
@@ -894,9 +922,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 							DateTime stamp = File.GetLastWriteTimeUtc(file);
 							using (var stream = File.OpenRead(file))
 							{
-								slices[i] = ReadHeader(file, stream, encoding);
-								slices[i].lastWriteTime = stamp;
-								ValidateFileStamp(slices[i], stream);
+								if (TryReadHeader(file, stream, encoding, out var slice))
+								{
+									slice.lastWriteTime = stamp;
+									ValidateFileStamp(slice, stream);
+									slices[imageCount++] = slice;
+								}
 							}
 						Volatile.Write(ref headersRead, i + 1);
 						}
@@ -909,6 +940,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 				yield return WaitForLoadTask(loadTask, () => Volatile.Read(ref headersRead), source, version, steps);
 				if (!CheckLoadRequest(source, version, steps)) yield break;
+				LoadHeadersCheckedCount = headersRead;
+				LoadDicomImageCount = imageCount;
 				if (loadTask.IsCanceled)
 				{
 					InvalidateLoadRequest();
@@ -921,6 +954,15 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					yield break;
 				}
 			}
+
+			if (LoadExcludedFileCount > 0)
+				Debug.Log($"[ReadDICOM] Excluded {LoadExcludedFileCount} non-DICOM document(s); found {imageCount} DICOM image(s).");
+			if (imageCount == 0)
+			{
+				FailLoad($"No DICOM images found in {source} after checking {files.Count} file(s).");
+				yield break;
+			}
+			if (imageCount != slices.Length) Array.Resize(ref slices, imageCount);
 
 			SetLoadStatus(LoadState.Preparing);
 			yield return null;
@@ -1106,12 +1148,36 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			return android ? Math.Min(MaxAndroidVolumeBytes, memory / 3) : memory - memory / 4;
 		}
 
-		private static LoadedSlice ReadHeader(string path, Stream stream, string encoding)
+		private static bool TryReadHeader(string path, Stream stream, string encoding, out LoadedSlice slice)
 		{
+			slice = default;
+			if (IsNonDicomDocument(path, stream)) return false;
+
 			var data = new DicomData();
 			long length = stream.Length;
 			if (!data.ParseHeader(stream, encoding)) throw new InvalidDataException("Missing or invalid DICOM image data.");
-			return new LoadedSlice { path = path, data = data, fileLength = length };
+			slice = new LoadedSlice { path = path, data = data, fileLength = length };
+			return true;
+		}
+
+		private static bool IsNonDicomDocument(string path, Stream stream)
+		{
+			string extension = Path.GetExtension(path);
+			if (!string.Equals(extension, ".txt", StringComparison.OrdinalIgnoreCase) &&
+			    !string.Equals(extension, ".md", StringComparison.OrdinalIgnoreCase) &&
+			    !string.Equals(extension, ".csv", StringComparison.OrdinalIgnoreCase)) return false;
+			if (DicomData.HasPart10Marker(stream)) return false;
+
+			// Exclude only known text sidecars. Binary-looking or ambiguous files still go through validation.
+			stream.Position = 0;
+			int prefixLength = (int)Math.Min(stream.Length, 512);
+			for (int i = 0; i < prefixLength; i++)
+			{
+				int value = stream.ReadByte();
+				if (value < 0 || value == 127 || (value < 32 && value != '\t' && value != '\r' && value != '\n'))
+					return false;
+			}
+			return true;
 		}
 
 		private static void ValidateFileStamp(LoadedSlice slice, Stream stream)
