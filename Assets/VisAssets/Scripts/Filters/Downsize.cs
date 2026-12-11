@@ -35,58 +35,34 @@ namespace VisAssets.SciVis.Structured.Downsize
 			serializedObject.Update();
 
 			EditorGUI.BeginChangeCheck();
-/*
-			int maxX = 100; int maxY = 100; int maxZ = 100;
 
-			// Dynamically determine the maximum allowed dimensions based on the loaded data field
-			if (downsize.pdf != null && downsize.pdf.dataLoaded && downsize.pdf.elements != null)
+			Vector3Int previousDims = targetDims.vector3IntValue;
+			Vector3Int currentDims = previousDims;
+			Vector3Int inputLimits = GetInputLimits(downsize);
+			int previousAndroidCap = androidMaxDim.intValue;
+
+			GUILayout.Space(5f);
+
+			currentDims.x = DrawRequestedSize("Requested Grid Size X", currentDims.x, inputLimits.x);
+
+			GUILayout.Space(5f);
+
+			currentDims.y = DrawRequestedSize("Requested Grid Size Y", currentDims.y, inputLimits.y);
+
+			GUILayout.Space(5f);
+
+			currentDims.z = DrawRequestedSize("Requested Grid Size Z", currentDims.z, inputLimits.z);
+
+			GUILayout.Space(5f);
+
+			bool dimensionsChanged = currentDims != previousDims;
+			if (dimensionsChanged) targetDims.vector3IntValue = currentDims;
+			if (currentDims.x > inputLimits.x || currentDims.y > inputLimits.y || currentDims.z > inputLimits.z)
 			{
-				maxX = 1; maxY = 1; maxZ = 1;
-				foreach (var el in downsize.pdf.elements)
-				{
-					if (el != null && el.dims != null && el.dims.Length >= 3)
-					{
-						maxX = Mathf.Max(maxX, el.dims[0]);
-						maxY = Mathf.Max(maxY, el.dims[1]);
-						maxZ = Mathf.Max(maxZ, el.dims[2]);
-					}
-				}
-
-#if UNITY_ANDROID
-				maxX = Mathf.Min(maxX, downsize.androidMaxDim);
-				maxY = Mathf.Min(maxY, downsize.androidMaxDim);
-				maxZ = Mathf.Min(maxZ, downsize.androidMaxDim);
-#endif
+				EditorGUILayout.HelpBox(
+					$"Saved request: {currentDims.x} × {currentDims.y} × {currentDims.z}. The controls show the dimensions available for all loaded input elements. See Data Field for each output size.",
+					MessageType.Info);
 			}
-*/
-			// ★修正：ロード状態に依存せず、モジュールが記憶している最大値を常に使用するストッパー
-			int maxX = downsize.maxDataDims.x;
-			int maxY = downsize.maxDataDims.y;
-			int maxZ = downsize.maxDataDims.z;
-
-#if UNITY_ANDROID
-			maxX = Mathf.Min(maxX, downsize.androidMaxDim);
-			maxY = Mathf.Min(maxY, downsize.androidMaxDim);
-			maxZ = Mathf.Min(maxZ, downsize.androidMaxDim);
-#endif
-
-			Vector3Int currentDims = targetDims.vector3IntValue;
-
-			GUILayout.Space(5f);
-
-			currentDims.x = EditorGUILayout.IntSlider("New Grid Size X", currentDims.x, 1, maxX);
-
-			GUILayout.Space(5f);
-
-			currentDims.y = EditorGUILayout.IntSlider("New Grid Size Y", currentDims.y, 1, maxY);
-
-			GUILayout.Space(5f);
-
-			currentDims.z = EditorGUILayout.IntSlider("New Grid Size Z", currentDims.z, 1, maxZ);
-
-			GUILayout.Space(5f);
-
-			targetDims.vector3IntValue = currentDims;
 
 			// Disable modification of the Android Max Size Cap during runtime to prevent inconsistencies
 			EditorGUI.BeginDisabledGroup(Application.isPlaying);
@@ -95,7 +71,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 			GUILayout.Space(5f);
 
-			if (EditorGUI.EndChangeCheck())
+			if (EditorGUI.EndChangeCheck() && (dimensionsChanged || androidMaxDim.intValue != previousAndroidCap))
 			{
 				Undo.RecordObject(target, "Downsize");
 				EditorUtility.SetDirty(target);
@@ -121,6 +97,49 @@ namespace VisAssets.SciVis.Structured.Downsize
 					downsize.activation.SetParameterChanged(ModuleState.PARAMETER_CHANGED);
 				}
 			}
+
+			int DrawRequestedSize(string label, int requestedSize, int inputLimit)
+			{
+				int sliderMax = Mathf.Min(512, inputLimit);
+				int displayedSize = Mathf.Clamp(requestedSize, 1, inputLimit);
+				using (new EditorGUILayout.HorizontalScope())
+				{
+					EditorGUILayout.PrefixLabel(label);
+
+					// Clamp the controls for the current input without changing the saved request on redraw.
+					EditorGUI.BeginChangeCheck();
+					float sliderValue = GUILayout.HorizontalSlider(Mathf.Min(displayedSize, sliderMax), 1, sliderMax);
+					if (EditorGUI.EndChangeCheck())
+						displayedSize = requestedSize = Mathf.RoundToInt(sliderValue);
+
+					EditorGUI.BeginChangeCheck();
+					int enteredSize = EditorGUILayout.IntField(displayedSize, GUILayout.Width(EditorGUIUtility.fieldWidth));
+					if (EditorGUI.EndChangeCheck() && enteredSize <= inputLimit)
+						requestedSize = Mathf.Max(1, enteredSize);
+
+					return requestedSize;
+				}
+			}
+		}
+
+		private static Vector3Int GetInputLimits(Downsize downsize)
+		{
+			var limits = new Vector3Int(int.MaxValue, int.MaxValue, int.MaxValue);
+			var parentField = downsize.pdf;
+			if (parentField == null && downsize.transform.parent != null)
+				parentField = downsize.transform.parent.GetComponent<DataField>();
+			if (parentField == null || !parentField.dataLoaded || parentField.elements == null) return limits;
+
+			foreach (var element in parentField.elements)
+			{
+				if (element == null || !element.isActive || !Downsize.IsSupportedGrid(element.fieldType)) continue;
+				int[] dims = element.dims;
+				if (dims == null || dims.Length != 3 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0) continue;
+				limits.x = Mathf.Min(limits.x, dims[0]);
+				limits.y = Mathf.Min(limits.y, dims[1]);
+				limits.z = Mathf.Min(limits.z, dims[2]);
+			}
+			return limits;
 		}
 	}
 #endif
@@ -139,6 +158,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 
 		[HideInInspector] public List<int> activeElements = new List<int>();
 		[HideInInspector] public Vector3Int maxDataDims = new Vector3Int(100, 100, 100);
+		private bool syncingUI;
 
 		// ==========================================================
 		// uGUI Compatibility Properties & Methods
@@ -242,19 +262,23 @@ namespace VisAssets.SciVis.Structured.Downsize
 			int[] limits = { oDims[0], oDims[1], oDims[2] };
 			int[] currentVals = { targetDims.x, targetDims.y, targetDims.z };
 
-			for (int i = 0; i < 3; i++)
+			syncingUI = true;
+			try
 			{
-				Transform sliderTransform = UIPanel.transform.Find($"{axes[i]}/Slider");
-				if (sliderTransform != null)
+				for (int i = 0; i < 3; i++)
 				{
+					Transform sliderTransform = UIPanel.transform.Find($"{axes[i]}/Slider");
+					if (sliderTransform == null) continue;
 					Slider slider = sliderTransform.GetComponent<Slider>();
-					if (slider != null)
-					{
-						slider.minValue = 1;
-						slider.maxValue = limits[i];
-						slider.value = currentVals[i];
-					}
+					if (slider == null) continue;
+					slider.minValue = 1;
+					slider.maxValue = limits[i];
+					slider.value = currentVals[i];
 				}
+			}
+			finally
+			{
+				syncingUI = false;
 			}
 		}
 
@@ -263,7 +287,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 		/// </summary>
 		public void SetDims(int[] ndims)
 		{
-			if (ndims == null || ndims.Length < 3) return;
+			if (syncingUI || ndims == null || ndims.Length < 3) return;
 /*
 			int maxX = int.MaxValue; int maxY = int.MaxValue; int maxZ = int.MaxValue;
 
@@ -292,7 +316,7 @@ namespace VisAssets.SciVis.Structured.Downsize
 			}
 		}
 
-		private static bool IsSupportedGrid(FieldType fieldType)
+		internal static bool IsSupportedGrid(FieldType fieldType)
 		{
 			return fieldType == FieldType.UNIFORM || fieldType == FieldType.RECTILINEAR || fieldType == FieldType.IRREGULAR;
 		}
