@@ -498,10 +498,30 @@ namespace VisAssets
 		{
 			if (!df.dataLoaded) return;
 
-			float[] offset = new float[3];
+			UpdateCenteringMetadata(out float maxDist);
+
+			foreach (Transform child in transform)
+			{
+				child.localPosition = centering ? -df.offset : Vector3.zero;
+			}
+
+			if (normalize && maxDist > 0)
+			{
+				float scale = 1f / maxDist * 10f;
+				transform.localScale = new Vector3(scale, scale, scale);
+			}
+			else
+			{
+				transform.localScale = Vector3.one;
+			}
+		}
+
+		private void UpdateCenteringMetadata(out float maxDist)
+		{
+			Vector3 offset = Vector3.zero;
 			float[] min = new float[3];
 			float[] max = new float[3];
-			float maxDist = float.MinValue;
+			maxDist = float.MinValue;
 
 			for (int i = 0; i < 3; i++)
 			{
@@ -556,33 +576,8 @@ namespace VisAssets
 			{
 				maxDist = Mathf.Max(maxDist, max[i] - min[i]);
 				offset[i] = min[i] + (max[i] - min[i]) / 2f;
-				df.offset[i] = offset[i];
 			}
-
-			if (centering)
-			{
-				foreach (Transform child in transform)
-				{
-					child.gameObject.transform.localPosition = new Vector3(-offset[0], -offset[1], -offset[2]);
-				}
-			}
-			else
-			{
-				foreach (Transform child in transform)
-				{
-					child.gameObject.transform.localPosition = Vector3.zero;
-				}
-			}
-
-			if (normalize && maxDist > 0)
-			{
-				float scale = 1f / maxDist * 10f;
-				transform.localScale = new Vector3(scale, scale, scale);
-			}
-			else
-			{
-				transform.localScale = Vector3.one;
-			}
+			df.offset = offset;
 		}
 
 		/// <summary>
@@ -608,16 +603,19 @@ namespace VisAssets
 		}
 
 		// Apply the existing geometry and loaded state before sending a commit notification.
-		protected void PrepareLoadedData()
+		protected void PrepareLoadedData() => PrepareLoadedData(true);
+
+		protected void PrepareLoadedData(bool applyPlacement)
 		{
 			df.dataLoaded = true;
 
 			if (centering)
 			{
-				Centering(autoResize);
+				if (applyPlacement) Centering(autoResize);
+				else UpdateCenteringMetadata(out _);
 			}
 
-			SetCoordinateSystem();
+			if (applyPlacement) SetCoordinateSystem();
 		}
 
 		/// <summary>

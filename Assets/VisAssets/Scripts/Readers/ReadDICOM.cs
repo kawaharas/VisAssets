@@ -1047,26 +1047,28 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			var oldAxis = df.upAxis;
 			var oldOffset = df.offset;
 			bool wasLoaded = df.dataLoaded;
+			bool applyPlacement = committedSlices == null;
 			var oldRotation = transform.rotation;
 			var oldScale = transform.localScale;
-			var childPositions = new List<(Transform child, Vector3 position)>();
+			List<(Transform child, Vector3 position)> childPositions = null;
 			ModuleState change = ModuleState.PARAMETER_CHANGED;
 
 			try
 			{
-				if (committedSlices != null && (!committedSamplingSteps.Equals(steps) || source != committedSource || series != committedSeries ||
+				if (!applyPlacement && (!committedSamplingSteps.Equals(steps) || source != committedSource || series != committedSeries ||
 				    !sliceIdentifiers.SequenceEqual(committedSlices) || !SameGrid(oldElements[0], candidate[0])))
 					change = ModuleState.DATAFIELD_CHANGED;
 
-				if (centering)
+				if (applyPlacement && centering)
 				{
+					childPositions = new List<(Transform child, Vector3 position)>();
 					foreach (Transform child in transform) childPositions.Add((child, child.localPosition));
 				}
 
 				candidate[0].SetActive(true);
 				df.elements = candidate;
 				df.upAxis = axis;
-				PrepareLoadedData();
+				PrepareLoadedData(applyPlacement);
 			}
 			catch (Exception ex)
 			{
@@ -1074,11 +1076,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				df.upAxis = oldAxis;
 				df.offset = oldOffset;
 				df.dataLoaded = wasLoaded;
-				transform.rotation = oldRotation;
-				transform.localScale = oldScale;
-				foreach (var entry in childPositions)
+				if (applyPlacement)
 				{
-					if (entry.child != null) entry.child.localPosition = entry.position;
+					transform.rotation = oldRotation;
+					transform.localScale = oldScale;
+					if (childPositions != null)
+					{
+						foreach (var entry in childPositions)
+						{
+							if (entry.child != null) entry.child.localPosition = entry.position;
+						}
+					}
 				}
 				Debug.LogError($"[ReadDICOM] Failed to publish volume: {ex.Message}");
 				return;
