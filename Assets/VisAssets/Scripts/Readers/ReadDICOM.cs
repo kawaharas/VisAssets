@@ -480,6 +480,21 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		// Allows both storage paths to be exercised without adding an Inspector option.
 		internal long ContiguousValueLimitBytes { get; set; } = MaxContiguousValueBytes;
 
+		private int zSamplingStep = 1;
+		internal int ZSamplingStep
+		{
+			get => zSamplingStep;
+			set
+			{
+				if (value < 1) throw new ArgumentOutOfRangeException(nameof(value), "Z sampling step must be at least 1.");
+				if (zSamplingStep == value) return;
+				zSamplingStep = value;
+				Interlocked.Increment(ref requestVersion);
+			}
+		}
+
+		internal int CommittedZSamplingStep { get; private set; } = 1;
+
 		private int requestVersion;
 		private string committedSource;
 		private string committedSeries;
@@ -569,7 +584,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			int version = Interlocked.Increment(ref requestVersion);
 			if (string.IsNullOrEmpty(dataSource)) return 0;
 
-			StartCoroutine(LoadFolderRoutine(dataSource, version));
+			StartCoroutine(LoadFolderRoutine(dataSource, version, ZSamplingStep));
 			
 			return 1; 
 		}
@@ -587,7 +602,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// <summary>
 		/// Reads and sorts headers before decoding one slice at a time into the candidate volume.
 		/// </summary>
-		private IEnumerator LoadFolderRoutine(string source, int version)
+		private IEnumerator LoadFolderRoutine(string source, int version, int zStep)
 		{
 			string encoding = fallbackEncoding;
 			bool hasUndef = useUndef;
@@ -686,6 +701,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 
 			VolumeValues volumeValues;
+			LoadedSlice[] sampledSlices = slices;
 			string series;
 			string[] sliceIdentifiers;
 			try
@@ -696,7 +712,12 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					return order != 0 ? order : StringComparer.Ordinal.Compare(a.path, b.path);
 				});
 				ValidateSlices(slices, out series, out sliceIdentifiers);
-				volumeValues = AllocateVolumeValues(slices, useWebRequest);
+				if (zStep > 1)
+				{
+					sampledSlices = new LoadedSlice[1 + (slices.Length - 1) / zStep];
+					for (int z = 0; z < sampledSlices.Length; z++) sampledSlices[z] = slices[z * zStep];
+				}
+				volumeValues = AllocateVolumeValues(sampledSlices, useWebRequest);
 			}
 			catch (Exception ex)
 			{
@@ -706,9 +727,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			if (useWebRequest)
 			{
-				for (int z = 0; z < slices.Length; z++)
+				for (int z = 0; z < sampledSlices.Length; z++)
 				{
-					var slice = slices[z];
+					var slice = sampledSlices[z];
 					byte[] rawBytes = null;
 					yield return StartCoroutine(FetchBinaryRoutine(slice.path, data => rawBytes = data));
 					if (!IsCurrentRequest(source, version)) yield break;
@@ -735,11 +756,11 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			{
 				Task decodeTask = Task.Run(() =>
 				{
-					for (int z = 0; z < slices.Length; z++)
+					for (int z = 0; z < sampledSlices.Length; z++)
 					{
 						if (version != Volatile.Read(ref requestVersion)) return;
 
-						var slice = slices[z];
+						var slice = sampledSlices[z];
 						using (var stream = File.OpenRead(slice.path))
 						{
 							ValidateFileStamp(slice, stream);
@@ -761,8 +782,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			List<DicomMetaEntry> metadata;
 			try
 			{
-				candidate = new[] { CreateCandidate(slices, volumeValues, hasUndef, undefValue) };
-				metadata = slices[0].data.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
+				candidate = new[] { CreateCandidate(sampledSlices, volumeValues, hasUndef, undefValue, zStep) };
+				metadata = sampledSlices[0].data.MetaData.Select(entry => new DicomMetaEntry { Tag = entry.Key, Value = entry.Value }).ToList();
 			}
 			catch (Exception ex)
 			{
@@ -775,7 +796,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
 			if (!statsSucceeded || !IsCurrentRequest(source, version)) yield break;
 
-			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis);
+			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis, zStep);
 		}
 
 		private VolumeValues AllocateVolumeValues(LoadedSlice[] slices, bool useWebRequest)
@@ -877,7 +898,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 		}
 
-		private static DataElement CreateCandidate(LoadedSlice[] slices, VolumeValues volumeValues, bool hasUndef, float undefValue)
+		private static DataElement CreateCandidate(LoadedSlice[] slices, VolumeValues volumeValues, bool hasUndef, float undefValue, int zStep)
 		{
 			var first = slices[0].data;
 			int width  = first.Width;
@@ -887,7 +908,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			float spacingX = first.PixelSpacingX  > 0 ? first.PixelSpacingX  : 1.0f;
 			float spacingY = first.PixelSpacingY  > 0 ? first.PixelSpacingY  : 1.0f;
 			float spacingZ = first.SliceThickness > 0 ? first.SliceThickness : 1.0f;
-			if (float.IsInfinity(width * spacingX) || float.IsInfinity(height * spacingY) || float.IsInfinity(depth * spacingZ))
+			long zExtent = (long)(depth - 1) * zStep + 1;
+			if (float.IsInfinity(width * spacingX) || float.IsInfinity(height * spacingY) || float.IsInfinity(zExtent * spacingZ))
 				throw new InvalidDataException("DICOM grid extent is not finite.");
 
 			List<float>[] coords = new List<float>[4];
@@ -909,7 +931,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			for (int k = 0; k < depth; k++)
 			{
-				coords[2].Add(k * spacingZ);
+				coords[2].Add((k * zStep) * spacingZ);
 			}
 
 			var element = new DataElement();
@@ -923,7 +945,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		}
 
 		private void CommitVolume(string source, string series, string[] sliceIdentifiers, DataElement[] candidate,
-		                          List<DicomMetaEntry> metadata, DataField.UpAxis axis)
+		                          List<DicomMetaEntry> metadata, DataField.UpAxis axis, int zStep)
 		{
 			var oldElements = df.elements;
 			var oldAxis = df.upAxis;
@@ -936,7 +958,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 			try
 			{
-				if (committedSlices != null && (source != committedSource || series != committedSeries ||
+				if (committedSlices != null && (zStep != CommittedZSamplingStep || source != committedSource || series != committedSeries ||
 				    !sliceIdentifiers.SequenceEqual(committedSlices) || !SameGrid(oldElements[0], candidate[0])))
 					change = ModuleState.DATAFIELD_CHANGED;
 
@@ -970,6 +992,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			committedSource = source;
 			committedSeries = series;
 			committedSlices = sliceIdentifiers;
+			CommittedZSamplingStep = zStep;
 			SetParentChangedIntoAllChildren(change);
 		}
 
