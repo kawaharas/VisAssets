@@ -469,6 +469,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		SerializedProperty xSamplingStepProp;
 		SerializedProperty ySamplingStepProp;
 		SerializedProperty zSamplingStepProp;
+		private double nextStatusRefresh;
+		private int displayedStatusRevision;
 
 		/// <summary>
 		/// Overrides the base class method. Initializes serialized properties specific to DICOM.
@@ -481,6 +483,20 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			xSamplingStepProp = serializedObject.FindProperty("xSamplingStep");
 			ySamplingStepProp = serializedObject.FindProperty("ySamplingStep");
 			zSamplingStepProp = serializedObject.FindProperty("zSamplingStep");
+			EditorApplication.update += RefreshLoadStatus;
+		}
+
+		private void OnDisable()
+		{
+			EditorApplication.update -= RefreshLoadStatus;
+		}
+
+		private void RefreshLoadStatus()
+		{
+			if (!Application.isPlaying || EditorApplication.timeSinceStartup < nextStatusRefresh) return;
+			nextStatusRefresh = EditorApplication.timeSinceStartup + 0.2;
+			if (target is ReadDICOM reader && reader != null && displayedStatusRevision != reader.LoadStatusRevision)
+				Repaint();
 		}
 
 		public override void OnInspectorGUI()
@@ -513,10 +529,37 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		}
 
 		/// <summary>
-		/// Overrides the base class method to prevent rendering default custom settings at the bottom.
+		/// Displays runtime load information without editing the serialized settings.
 		/// </summary>
 		protected override void DrawCustomSettingsBottom()
 		{
+			var reader = (ReadDICOM)target;
+			displayedStatusRevision = reader.LoadStatusRevision;
+			var state = Application.isPlaying ? reader.CurrentLoadState : ReadDICOM.LoadState.Idle;
+			string label;
+			switch (state)
+			{
+				case ReadDICOM.LoadState.ReadingHeaders: label = "Reading Headers"; break;
+				case ReadDICOM.LoadState.LoadingSlices: label = "Loading Slices"; break;
+				case ReadDICOM.LoadState.ComputingStatistics: label = "Computing Statistics"; break;
+				default: label = state.ToString(); break;
+			}
+
+			EditorGUILayout.Space();
+			EditorGUILayout.LabelField("Load Status", EditorStyles.boldLabel);
+			EditorGUILayout.LabelField("State", label);
+			if (state == ReadDICOM.LoadState.Idle) return;
+
+			Vector3Int steps = reader.LoadSamplingSteps;
+			EditorGUILayout.LabelField("Sampling Step (X/Y/Z)", $"{steps.x} / {steps.y} / {steps.z}");
+			if (reader.LoadProgress is float progress)
+			{
+				string units = state == ReadDICOM.LoadState.ReadingHeaders ? "files" : "slices";
+				EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(), progress,
+					$"{reader.LoadProcessedCount} / {reader.LoadTotalCount} {units}");
+			}
+			if (state == ReadDICOM.LoadState.Failed)
+				EditorGUILayout.HelpBox(reader.LoadError, MessageType.Error);
 		}
 	}
 #endif
@@ -526,6 +569,28 @@ namespace VisAssets.SciVis.Structured.DataLoader
 	// =========================================================================
 	public class ReadDICOM : ReadModuleTemplate
 	{
+		public enum LoadState
+		{
+			Idle,
+			ReadingHeaders,
+			Preparing,
+			LoadingSlices,
+			ComputingStatistics,
+			Completed,
+			Failed,
+			Cancelled
+		}
+
+		// Read these runtime properties on the Unity main thread.
+		public LoadState CurrentLoadState { get; private set; }
+		public int LoadRequestId { get; private set; }
+		public Vector3Int LoadSamplingSteps { get; private set; }
+		public int LoadProcessedCount { get; private set; }
+		public int LoadTotalCount { get; private set; }
+		public float? LoadProgress => LoadTotalCount > 0 ? (float?)LoadProcessedCount / LoadTotalCount : null;
+		public string LoadError { get; private set; }
+		internal int LoadStatusRevision { get; private set; }
+
 		public string fallbackEncoding = "shift_jis";
 
 		public List<DicomMetaEntry> metaDataList = new List<DicomMetaEntry>();
@@ -663,9 +728,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		{
 			Vector3Int steps = SamplingSteps;
 			int version = Interlocked.Increment(ref requestVersion);
-			if (string.IsNullOrEmpty(dataSource)) return 0;
+			LoadRequestId = version;
+			LoadSamplingSteps = steps;
+			SetLoadStatus(LoadState.ReadingHeaders);
+			string source = dataSource;
+			if (string.IsNullOrEmpty(source))
+			{
+				FailLoad("No DICOM folder was specified.");
+				return 0;
+			}
 
-			StartCoroutine(LoadFolderRoutine(dataSource, version, steps));
+			StartCoroutine(TrackLoadRoutine(LoadFolderRoutine(source, version, steps), source, version, steps));
 			
 			return 1; 
 		}
@@ -678,11 +751,65 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		internal void InvalidateLoadRequest()
 		{
 			Interlocked.Increment(ref requestVersion);
+			if (IsLoading) SetLoadStatus(LoadState.Cancelled);
 		}
 
-		private bool IsCurrentRequest(string source, int version, Vector3Int steps)
+		private bool IsLoading => CurrentLoadState == LoadState.ReadingHeaders ||
+		                          CurrentLoadState == LoadState.Preparing ||
+		                          CurrentLoadState == LoadState.LoadingSlices ||
+		                          CurrentLoadState == LoadState.ComputingStatistics;
+
+		private bool CheckLoadRequest(string source, int version, Vector3Int steps)
 		{
-			return version == requestVersion && source == dataSource && steps.Equals(SamplingSteps);
+			if (version != requestVersion || !IsLoading) return false;
+			if (source == dataSource && steps.Equals(SamplingSteps)) return true;
+			InvalidateLoadRequest();
+			return false;
+		}
+
+		private void SetLoadStatus(LoadState state, int total = 0, string error = null)
+		{
+			CurrentLoadState = state;
+			LoadProcessedCount = 0;
+			LoadTotalCount = total;
+			LoadError = error;
+			LoadStatusRevision++;
+		}
+
+		private void ReportLoadedItems(int count)
+		{
+			if (count == LoadProcessedCount) return;
+			LoadProcessedCount = count;
+			LoadStatusRevision++;
+		}
+
+		private void FailLoad(string reason)
+		{
+			SetLoadStatus(LoadState.Failed, error: reason);
+			Debug.LogError($"[ReadDICOM] {reason}");
+		}
+
+		// Observe unexpected exceptions from the load and its nested coroutines on the main thread.
+		private IEnumerator TrackLoadRoutine(IEnumerator routine, string source, int version, Vector3Int steps)
+		{
+			using (routine as IDisposable)
+			{
+				while (CheckLoadRequest(source, version, steps))
+				{
+					object instruction;
+					try
+					{
+						if (!routine.MoveNext()) yield break;
+						instruction = routine.Current;
+					}
+					catch (Exception ex)
+					{
+						if (CheckLoadRequest(source, version, steps)) FailLoad(ex.Message);
+						yield break;
+					}
+					yield return instruction;
+				}
+			}
 		}
 
 		/// <summary>
@@ -703,13 +830,13 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 			catch (Exception ex)
 			{
-				Debug.LogError($"[ReadDICOM] Failed to list {source}: {ex.Message}");
+				FailLoad($"Failed to list {source}: {ex.Message}");
 				yield break;
 			}
 
 			if (files.Count == 0)
 			{
-				Debug.LogWarning($"[ReadDICOM] No files found in the specified directory: {source}");
+				FailLoad($"No files found in the specified directory: {source}");
 				yield break;
 			}
 
@@ -717,6 +844,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 								 Application.platform == RuntimePlatform.WebGLPlayer || 
 								 source.Contains("://");
 			var slices = new LoadedSlice[files.Count];
+			SetLoadStatus(LoadState.ReadingHeaders, files.Count);
 
 			if (useWebRequest)
 			{
@@ -726,8 +854,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					string file = files[i];
 					byte[] rawBytes = null;
 
-					yield return StartCoroutine(FetchBinaryRoutine(file, (data) => { rawBytes = data; }));
-					if (!IsCurrentRequest(source, version, steps)) yield break;
+					yield return StartCoroutine(TrackLoadRoutine(FetchBinaryRoutine(file, data => rawBytes = data), source, version, steps));
+					if (!CheckLoadRequest(source, version, steps)) yield break;
 
 					try
 					{
@@ -741,14 +869,16 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 					catch (Exception ex)
 					{
-						Debug.LogError($"[ReadDICOM] Failed to load file ({file}): {ex.Message}");
+						FailLoad($"Failed to load file ({file}): {ex.Message}");
 						yield break;
 					}
+					ReportLoadedItems(i + 1);
 				}
 			}
 			else
 			{
 				// Seekable desktop files only need to be read up to the start of Pixel Data.
+				int headersRead = 0;
 				Task loadTask = Task.Run(() =>
 				{
 					for (int i = 0; i < files.Count; i++)
@@ -768,6 +898,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 								slices[i].lastWriteTime = stamp;
 								ValidateFileStamp(slices[i], stream);
 							}
+						Volatile.Write(ref headersRead, i + 1);
 						}
 						catch (Exception ex)
 						{
@@ -776,15 +907,23 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 				});
 
-				yield return new WaitUntil(() => loadTask.IsCompleted);
-				if (!IsCurrentRequest(source, version, steps) || loadTask.IsCanceled) yield break;
+				yield return WaitForLoadTask(loadTask, () => Volatile.Read(ref headersRead), source, version, steps);
+				if (!CheckLoadRequest(source, version, steps)) yield break;
+				if (loadTask.IsCanceled)
+				{
+					InvalidateLoadRequest();
+					yield break;
+				}
 
 				if (loadTask.IsFaulted)
 				{
-					Debug.LogError($"[ReadDICOM] {loadTask.Exception.GetBaseException().Message}");
+					FailLoad(loadTask.Exception.GetBaseException().Message);
 					yield break;
 				}
 			}
+
+			SetLoadStatus(LoadState.Preparing);
+			yield return null;
 
 			VolumeValues volumeValues;
 			int[] xIndices, yIndices;
@@ -806,18 +945,20 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 			catch (Exception ex)
 			{
-				Debug.LogError($"[ReadDICOM] Failed to prepare volume: {ex.Message}");
+				FailLoad($"Failed to prepare volume: {ex.Message}");
 				yield break;
 			}
 
+			SetLoadStatus(LoadState.LoadingSlices, sliceIndices.Length);
+			int slicesLoaded = 0;
 			if (useWebRequest)
 			{
 				foreach (int sliceIndex in sliceIndices)
 				{
 					var slice = slices[sliceIndex];
 					byte[] rawBytes = null;
-					yield return StartCoroutine(FetchBinaryRoutine(slice.path, data => rawBytes = data));
-					if (!IsCurrentRequest(source, version, steps)) yield break;
+					yield return StartCoroutine(TrackLoadRoutine(FetchBinaryRoutine(slice.path, data => rawBytes = data), source, version, steps));
+					if (!CheckLoadRequest(source, version, steps)) yield break;
 
 					try
 					{
@@ -832,9 +973,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 					catch (Exception ex)
 					{
-						Debug.LogError($"[ReadDICOM] Failed to decode ({slice.path}): {ex.Message}");
+						FailLoad($"Failed to decode ({slice.path}): {ex.Message}");
 						yield break;
 					}
+					ReportLoadedItems(++slicesLoaded);
 				}
 			}
 			else
@@ -852,13 +994,19 @@ namespace VisAssets.SciVis.Structured.DataLoader
 							volumeValues.AppendSlice(slice.data, stream, xIndices, yIndices);
 							ValidateFileStamp(slice, stream);
 						}
+						Volatile.Write(ref slicesLoaded, slicesLoaded + 1);
 					}
 				});
-				yield return new WaitUntil(() => decodeTask.IsCompleted);
-				if (!IsCurrentRequest(source, version, steps) || decodeTask.IsCanceled) yield break;
+				yield return WaitForLoadTask(decodeTask, () => Volatile.Read(ref slicesLoaded), source, version, steps);
+				if (!CheckLoadRequest(source, version, steps)) yield break;
+				if (decodeTask.IsCanceled)
+				{
+					InvalidateLoadRequest();
+					yield break;
+				}
 				if (decodeTask.IsFaulted)
 				{
-					Debug.LogError($"[ReadDICOM] Failed to decode volume: {decodeTask.Exception.GetBaseException().Message}");
+					FailLoad($"Failed to decode volume: {decodeTask.Exception.GetBaseException().Message}");
 					yield break;
 				}
 			}
@@ -873,16 +1021,35 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			}
 			catch (Exception ex)
 			{
-				Debug.LogError($"[ReadDICOM] Failed to build volume: {ex.Message}");
+				FailLoad($"Failed to build volume: {ex.Message}");
 				yield break;
 			}
 
 			volumeValues = null;
+			SetLoadStatus(LoadState.ComputingStatistics);
 			bool statsSucceeded = false;
-			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
-			if (!statsSucceeded || !IsCurrentRequest(source, version, steps)) yield break;
+			yield return StartCoroutine(TrackLoadRoutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success),
+				source, version, steps));
+			if (!CheckLoadRequest(source, version, steps)) yield break;
+			if (!statsSucceeded)
+			{
+				FailLoad("Statistics calculation failed. See the Console for details.");
+				yield break;
+			}
 
-			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis, steps);
+			if (CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis, steps) &&
+			    CheckLoadRequest(source, version, steps))
+				SetLoadStatus(LoadState.Completed);
+		}
+
+		private WaitUntil WaitForLoadTask(Task task, Func<int> getCount, string source, int version, Vector3Int steps)
+		{
+			return new WaitUntil(() =>
+			{
+				bool completed = task.IsCompleted;
+				if (CheckLoadRequest(source, version, steps)) ReportLoadedItems(getCount());
+				return completed;
+			});
 		}
 
 		private static int[] GetSampledIndices(int length, int step)
@@ -1040,7 +1207,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			return element;
 		}
 
-		private void CommitVolume(string source, string series, string[] sliceIdentifiers, DataElement[] candidate,
+		private bool CommitVolume(string source, string series, string[] sliceIdentifiers, DataElement[] candidate,
 		                          List<DicomMetaEntry> metadata, DataField.UpAxis axis, Vector3Int steps)
 		{
 			var oldElements = df.elements;
@@ -1088,8 +1255,8 @@ namespace VisAssets.SciVis.Structured.DataLoader
 						}
 					}
 				}
-				Debug.LogError($"[ReadDICOM] Failed to publish volume: {ex.Message}");
-				return;
+				FailLoad($"Failed to publish volume: {ex.Message}");
+				return false;
 			}
 
 			metaDataList = metadata;
@@ -1098,6 +1265,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			committedSlices = sliceIdentifiers;
 			committedSamplingSteps = steps;
 			SetParentChangedIntoAllChildren(change);
+			return true;
 		}
 
 		private static bool SameGrid(DataElement previous, DataElement candidate)
