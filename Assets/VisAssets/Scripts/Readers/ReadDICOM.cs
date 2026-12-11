@@ -466,6 +466,9 @@ namespace VisAssets.SciVis.Structured.DataLoader
 	public class ReadDICOMEditor : ReadModuleTemplateEditor
 	{
 		SerializedProperty fallbackEncodingProp;
+		SerializedProperty xSamplingStepProp;
+		SerializedProperty ySamplingStepProp;
+		SerializedProperty zSamplingStepProp;
 
 		/// <summary>
 		/// Overrides the base class method. Initializes serialized properties specific to DICOM.
@@ -475,6 +478,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			base.OnEnable();
 
 			fallbackEncodingProp = serializedObject.FindProperty("fallbackEncoding");
+			xSamplingStepProp = serializedObject.FindProperty("xSamplingStep");
+			ySamplingStepProp = serializedObject.FindProperty("ySamplingStep");
+			zSamplingStepProp = serializedObject.FindProperty("zSamplingStep");
+		}
+
+		public override void OnInspectorGUI()
+		{
+			var reader = (ReadDICOM)target;
+			Vector3Int previousSteps = reader.SamplingSteps;
+			base.OnInspectorGUI();
+			if (Application.isPlaying && !previousSteps.Equals(reader.SamplingSteps)) reader.InvalidateLoadRequest();
 		}
 
 		/// <summary>
@@ -485,6 +499,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			GUILayout.Space(5f);
 			EditorGUILayout.PropertyField(fallbackEncodingProp, new GUIContent("Fallback Encoding"));
 			GUILayout.Space(5f);
+			EditorGUILayout.LabelField("Sampling", EditorStyles.boldLabel);
+			DrawSamplingStep(xSamplingStepProp, "X Sampling Step");
+			DrawSamplingStep(ySamplingStepProp, "Y Sampling Step");
+			DrawSamplingStep(zSamplingStepProp, "Z Sampling Step");
+			GUILayout.Space(5f);
+		}
+
+		private static void DrawSamplingStep(SerializedProperty step, string label)
+		{
+			EditorGUILayout.PropertyField(step, new GUIContent(label));
+			if (step.intValue < 1) step.intValue = 1;
 		}
 
 		/// <summary>
@@ -513,39 +538,40 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		// Allows both storage paths to be exercised without adding an Inspector option.
 		internal long ContiguousValueLimitBytes { get; set; } = MaxContiguousValueBytes;
 
-		private int xSamplingStep = 1;
-		private int ySamplingStep = 1;
-		private int zSamplingStep = 1;
+		[SerializeField] private int xSamplingStep = 1;
+		[SerializeField] private int ySamplingStep = 1;
+		[SerializeField] private int zSamplingStep = 1;
 		private Vector3Int committedSamplingSteps = new Vector3Int(1, 1, 1);
 
 		internal int XSamplingStep
 		{
-			get => xSamplingStep;
+			get => Math.Max(1, xSamplingStep);
 			set => SetSamplingStep(ref xSamplingStep, value);
 		}
 
 		internal int YSamplingStep
 		{
-			get => ySamplingStep;
+			get => Math.Max(1, ySamplingStep);
 			set => SetSamplingStep(ref ySamplingStep, value);
 		}
 
 		internal int ZSamplingStep
 		{
-			get => zSamplingStep;
+			get => Math.Max(1, zSamplingStep);
 			set => SetSamplingStep(ref zSamplingStep, value);
 		}
 
 		internal int CommittedXSamplingStep => committedSamplingSteps.x;
 		internal int CommittedYSamplingStep => committedSamplingSteps.y;
 		internal int CommittedZSamplingStep => committedSamplingSteps.z;
+		internal Vector3Int SamplingSteps => new Vector3Int(XSamplingStep, YSamplingStep, ZSamplingStep);
 
 		private void SetSamplingStep(ref int step, int value)
 		{
 			if (value < 1) throw new ArgumentOutOfRangeException(nameof(value), "Sampling step must be at least 1.");
 			if (step == value) return;
 			step = value;
-			Interlocked.Increment(ref requestVersion);
+			InvalidateLoadRequest();
 		}
 
 		private int requestVersion;
@@ -619,6 +645,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			useByteswapMenu   = false;
 			useHeaderSkipMenu = false;
 			upAxis = DataField.UpAxis.Z;
+			XSamplingStep = YSamplingStep = ZSamplingStep = 1;
 		}
 #endif
 
@@ -634,10 +661,10 @@ namespace VisAssets.SciVis.Structured.DataLoader
 		/// </summary>
 		public override int BodyFunc()
 		{
+			Vector3Int steps = SamplingSteps;
 			int version = Interlocked.Increment(ref requestVersion);
 			if (string.IsNullOrEmpty(dataSource)) return 0;
 
-			var steps = new Vector3Int(XSamplingStep, YSamplingStep, ZSamplingStep);
 			StartCoroutine(LoadFolderRoutine(dataSource, version, steps));
 			
 			return 1; 
@@ -645,12 +672,17 @@ namespace VisAssets.SciVis.Structured.DataLoader
 
 		private void OnDisable()
 		{
+			InvalidateLoadRequest();
+		}
+
+		internal void InvalidateLoadRequest()
+		{
 			Interlocked.Increment(ref requestVersion);
 		}
 
-		private bool IsCurrentRequest(string source, int version)
+		private bool IsCurrentRequest(string source, int version, Vector3Int steps)
 		{
-			return version == requestVersion && source == dataSource;
+			return version == requestVersion && source == dataSource && steps.Equals(SamplingSteps);
 		}
 
 		/// <summary>
@@ -695,7 +727,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					byte[] rawBytes = null;
 
 					yield return StartCoroutine(FetchBinaryRoutine(file, (data) => { rawBytes = data; }));
-					if (!IsCurrentRequest(source, version)) yield break;
+					if (!IsCurrentRequest(source, version, steps)) yield break;
 
 					try
 					{
@@ -745,7 +777,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 				});
 
 				yield return new WaitUntil(() => loadTask.IsCompleted);
-				if (!IsCurrentRequest(source, version) || loadTask.IsCanceled) yield break;
+				if (!IsCurrentRequest(source, version, steps) || loadTask.IsCanceled) yield break;
 
 				if (loadTask.IsFaulted)
 				{
@@ -785,7 +817,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					var slice = slices[sliceIndex];
 					byte[] rawBytes = null;
 					yield return StartCoroutine(FetchBinaryRoutine(slice.path, data => rawBytes = data));
-					if (!IsCurrentRequest(source, version)) yield break;
+					if (!IsCurrentRequest(source, version, steps)) yield break;
 
 					try
 					{
@@ -823,7 +855,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 					}
 				});
 				yield return new WaitUntil(() => decodeTask.IsCompleted);
-				if (!IsCurrentRequest(source, version) || decodeTask.IsCanceled) yield break;
+				if (!IsCurrentRequest(source, version, steps) || decodeTask.IsCanceled) yield break;
 				if (decodeTask.IsFaulted)
 				{
 					Debug.LogError($"[ReadDICOM] Failed to decode volume: {decodeTask.Exception.GetBaseException().Message}");
@@ -848,7 +880,7 @@ namespace VisAssets.SciVis.Structured.DataLoader
 			volumeValues = null;
 			bool statsSucceeded = false;
 			yield return StartCoroutine(CalcStatsForElementsRoutine(candidate, success => statsSucceeded = success));
-			if (!statsSucceeded || !IsCurrentRequest(source, version)) yield break;
+			if (!statsSucceeded || !IsCurrentRequest(source, version, steps)) yield break;
 
 			CommitVolume(source, series, sliceIdentifiers, candidate, metadata, axis, steps);
 		}
