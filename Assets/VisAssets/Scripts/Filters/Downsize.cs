@@ -411,47 +411,49 @@ namespace VisAssets.SciVis.Structured.Downsize
 					}
 				}
 
-				int[][] idx = new int[3][];
+				var axisSamples = new (int lower, int upper, float fraction)[3][];
 				for (int n = 0; n < 3; n++)
 				{
-					idx[n] = new int[nDims[n]];
+					var samples = new (int lower, int upper, float fraction)[nDims[n]];
+					axisSamples[n] = samples;
 					float[] coord = src.coords[n];
 					bool ascending = coord.First() < coord.Last();
 
 					for (int j = 0; j < nDims[n]; j++)
 					{
-						idx[n][j] = Mathf.Max(0, oDims[n] - 2);
+						float position = icoords[n][j];
+						int lower = Mathf.Max(0, oDims[n] - 2);
 
 						for (int i = 0; i < oDims[n] - 1; i++)
 						{
-							if (ascending ? coord[i + 1] >= icoords[n][j] : coord[i + 1] <= icoords[n][j])
+							if (ascending ? coord[i + 1] >= position : coord[i + 1] <= position)
 							{
-								idx[n][j] = i;
+								lower = i;
 								break;
 							}
 						}
+
+						int upper = lower == oDims[n] - 1 ? lower : lower + 1;
+						float lowerCoord = coord[lower];
+						float upperCoord = coord[upper];
+						float fraction = 0;
+						if (lowerCoord != upperCoord) fraction = (position - lowerCoord) / (upperCoord - lowerCoord);
+						samples[j] = (lower, upper, fraction);
 					}
 				}
 
+				var xSamples = axisSamples[0];
+				var ySamples = axisSamples[1];
+				var zSamples = axisSamples[2];
 				for (int k = 0; k < nDims[2]; k++)
 				{
 					for (int j = 0; j < nDims[1]; j++)
 					{
 						for (int i = 0; i < nDims[0]; i++)
 						{
-							int xa = idx[0][i];
-							int xb = (xa == oDims[0] - 1) ? xa : xa + 1;
-							int ya = idx[1][j];
-							int yb = (ya == oDims[1] - 1) ? ya : ya + 1;
-							int za = idx[2][k];
-							int zb = (oDims[2] == 1 || za == oDims[2] - 1) ? za : za + 1;
-
-							float x0 = src.coords[0][xa];
-							float x1 = src.coords[0][xb];
-							float y0 = src.coords[1][ya];
-							float y1 = src.coords[1][yb];
-							float z0 = src.coords[2][za];
-							float z1 = src.coords[2][zb];
+							var (xa, xb, p) = xSamples[i];
+							var (ya, yb, q) = ySamples[j];
+							var (za, zb, r) = zSamples[k];
 
 							float v0 = ReadValue(src, sourceValues, (za * planeStride) + (ya * sx) + xa);
 							float v1 = ReadValue(src, sourceValues, (za * planeStride) + (ya * sx) + xb);
@@ -461,12 +463,6 @@ namespace VisAssets.SciVis.Structured.Downsize
 							float v5 = ReadValue(src, sourceValues, (za * planeStride) + (yb * sx) + xb);
 							float v6 = ReadValue(src, sourceValues, (zb * planeStride) + (yb * sx) + xa);
 							float v7 = ReadValue(src, sourceValues, (zb * planeStride) + (yb * sx) + xb);
-
-							float p = 0, q = 0, r = 0;
-
-							if (x0 != x1) p = (icoords[0][i] - x0) / (x1 - x0);
-							if (y0 != y1) q = (icoords[1][j] - y0) / (y1 - y0);
-							if (z0 != z1) r = (icoords[2][k] - z0) / (z1 - z0);
 
 							bool isUndef = false; float undef = src.undef;
 							if (src.useUndef && (v0 == undef || v1 == undef || v2 == undef || v3 == undef ||
