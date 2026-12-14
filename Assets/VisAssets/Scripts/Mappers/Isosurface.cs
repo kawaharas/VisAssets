@@ -83,9 +83,8 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				EditorGUILayout.LabelField("GPU Result", state == Isosurface.GpuResult.CapacityExceeded ? "Capacity Exceeded" : state.ToString());
 				EditorGUILayout.LabelField("Requested Threshold", _threshold.ToString("G9"));
 				EditorGUILayout.LabelField("Displayed Threshold", isosurface.DisplayedGpuThreshold?.ToString("G9") ?? "No surface");
-				bool countAvailable = state == Isosurface.GpuResult.Completed || state == Isosurface.GpuResult.Empty ||
-				                      state == Isosurface.GpuResult.CapacityExceeded;
-				EditorGUILayout.LabelField("Generated Triangles", countAvailable ? isosurface.GeneratedGpuTriangleCount.ToString() : "—");
+				EditorGUILayout.LabelField("Generated Triangles", isosurface.HasGeneratedGpuTriangleCount
+					? isosurface.GeneratedGpuTriangleCount.ToString() : "—");
 				EditorGUILayout.LabelField("Drawable Triangles", isosurface.DrawableGpuTriangleCount.ToString());
 				EditorGUILayout.LabelField("GPU Triangle Capacity", isosurface.GpuTriangleCapacity.ToString());
 				if (state == Isosurface.GpuResult.CapacityExceeded)
@@ -93,7 +92,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 					var message = isosurface.DisplayedGpuThreshold.HasValue
 						? "The requested threshold exceeds GPU triangle capacity. Showing the previous result."
 						: "GPU triangle capacity exceeded. No surface is displayed.";
-					EditorGUILayout.HelpBox(message, MessageType.Warning);
+					EditorGUILayout.HelpBox(isosurface.GpuFailureReason ?? message, MessageType.Warning);
 				}
 				else if (state == Isosurface.GpuResult.Failed)
 					EditorGUILayout.HelpBox(isosurface.GpuFailureReason, MessageType.Error);
@@ -267,8 +266,9 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		private static readonly bool UseSeparateGpuMeshes = false;
 		private const int InitialGpuTriangleCapacity = 65536 * 21;
 #endif
-		// The policy limit can be raised independently of the initial allocation.
-		private const int MaxAllowedGpuTriangleCapacity = InitialGpuTriangleCapacity;
+		private const int MaxWindowsGpuTriangleCapacity = 4 * 1024 * 1024;
+		private const long BytesPerMiB = 1024L * 1024L;
+		private const long MaxWindowsGpuBudget = 2048 * BytesPerMiB;
 		private const int GpuVertexStride = sizeof(float) * 10;
 		private const int GpuIndexStride = sizeof(uint);
 
@@ -278,6 +278,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			internal readonly GraphicsBuffer VertexBuffer;
 			internal readonly int TriangleCapacity;
 			internal GraphicsFence? LastUse;
+			internal long LastDispatch;
 			internal DataElement Source;
 			internal int SourceVersion;
 
@@ -299,13 +300,21 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		private GpuOutput gpuOutput;
 		private GpuOutput spareGpuOutput;
 		private GpuOutput displayedGpuOutput;
+		private GpuOutput replacedGpuOutput;
+		private GpuOutput retiredGpuOutput;
+		private AsyncGPUReadbackRequest? retiredGpuReadback;
+		private long gpuDispatchSerial;
+		private long completedGpuDispatchSerial;
+		private long deferredGpuOutputBytes;
+		private int deferredGpuOutputFrame;
 		private int gpuSourceVersion;
-		internal enum GpuResult { Idle, Computing, Completed, Empty, CapacityExceeded, Failed }
+		internal enum GpuResult { Idle, Computing, Expanding, Completed, Empty, CapacityExceeded, Failed }
 		internal GpuResult GpuCalculationState { get; private set; }
 		internal float? DisplayedGpuThreshold { get; private set; }
 		internal string GpuFailureReason { get; private set; }
 		internal int GpuTriangleCapacity => (gpuOutput ?? spareGpuOutput)?.TriangleCapacity ?? 0;
 		internal uint GeneratedGpuTriangleCount { get; private set; }
+		internal bool HasGeneratedGpuTriangleCount { get; private set; }
 		internal int DrawableGpuTriangleCount { get; private set; }
 
 		int[]   packedTables;
@@ -387,7 +396,8 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 		private static int ValidateGpuOutputCapacity(long triangleCapacity, long maxGraphicsBufferSize)
 		{
-			if (triangleCapacity <= 0 || triangleCapacity > MaxAllowedGpuTriangleCapacity)
+			int maxCapacity = UseSeparateGpuMeshes ? MaxWindowsGpuTriangleCapacity : InitialGpuTriangleCapacity;
+			if (triangleCapacity <= 0 || triangleCapacity > maxCapacity)
 				throw new ArgumentOutOfRangeException(nameof(triangleCapacity), "GPU triangle capacity is outside the platform limit.");
 
 			long vertexCount = checked(triangleCapacity * 3L);
@@ -403,6 +413,69 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				throw new InvalidOperationException("GPU mesh capacity exceeds the device limit for a single graphics buffer.");
 
 			return (int)vertexCount;
+		}
+
+		private static long GetGpuOutputBytes(long capacity)
+		{
+			return checked(capacity * 3L * (GpuVertexStride + GpuIndexStride));
+		}
+
+		private static long GetGpuBufferBytes(ComputeBuffer buffer)
+		{
+			return buffer == null ? 0 : checked((long)buffer.count * buffer.stride);
+		}
+
+		private long GetLiveGpuBytes()
+		{
+			return checked(GetGpuBufferBytes(cvBufferSingle) + GetGpuBufferBytes(cvmBuffer) +
+			               GetGpuBufferBytes(dummyFloatBuffer) + GetGpuBufferBytes(dummyFloat4Buffer) +
+			               GetGpuBufferBytes(tablesBuffer) + GetGpuBufferBytes(counterBuffer) + GetGpuBufferBytes(counterCheckBuffer) +
+			               GetGpuOutputBytes(gpuOutput?.TriangleCapacity ?? 0) +
+			               GetGpuOutputBytes(spareGpuOutput?.TriangleCapacity ?? 0) +
+			               GetGpuOutputBytes(replacedGpuOutput?.TriangleCapacity ?? 0) +
+			               GetGpuOutputBytes(retiredGpuOutput?.TriangleCapacity ?? 0) +
+			               (deferredGpuOutputFrame == Time.frameCount ? deferredGpuOutputBytes : 0));
+		}
+
+		private bool TryGetExpandedGpuCapacity(uint required, out int capacity, out string reason)
+		{
+			capacity = 0;
+			reason = null;
+			if (required > MaxWindowsGpuTriangleCapacity)
+			{
+				reason = $"Required triangles ({required:N0}) exceed the Windows limit ({MaxWindowsGpuTriangleCapacity:N0}).";
+				return false;
+			}
+			if (SystemInfo.graphicsMemorySize <= 0)
+			{
+				reason = "GPU memory capacity is unknown. The output mesh was not expanded.";
+				return false;
+			}
+
+			long maxBufferBytes = SystemInfo.maxGraphicsBufferSize;
+			long deviceCapacity = Math.Min(maxBufferBytes / (3L * GpuVertexStride), maxBufferBytes / (3L * GpuIndexStride));
+			if (required > deviceCapacity)
+			{
+				reason = "The required mesh exceeds the device limit for a single graphics buffer.";
+				return false;
+			}
+
+			// Budget only the buffers this module owns. Leave headroom for rendering and other allocations.
+			long budget = Math.Min(MaxWindowsGpuBudget, checked((long)SystemInfo.graphicsMemorySize * BytesPerMiB / 2));
+			long liveBytes = GetLiveGpuBytes();
+			long requiredPeak = checked(liveBytes + GetGpuOutputBytes(required));
+			if (requiredPeak > budget)
+			{
+				reason = $"Estimated GPU buffer peak ({requiredPeak / (double)BytesPerMiB:F1} MiB) exceeds the Isosurface budget ({budget / (double)BytesPerMiB:F1} MiB).";
+				return false;
+			}
+
+			const int capacityIncrement = 65536;
+			long roundedCapacity = checked(((long)required + capacityIncrement - 1) / capacityIncrement * capacityIncrement);
+			roundedCapacity = Math.Min(roundedCapacity, Math.Min(deviceCapacity, MaxWindowsGpuTriangleCapacity));
+			long roundedPeak = checked(liveBytes + GetGpuOutputBytes(roundedCapacity));
+			capacity = checked((int)(roundedPeak <= budget ? roundedCapacity : required));
+			return true;
 		}
 
 		private static GpuOutput CreateGpuOutputMesh(int triangleCapacity)
@@ -499,7 +572,9 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		private void LateUpdate()
 		{
 			// MapperModuleTemplate skips its update when the parent has no loaded data.
-			if (!UseSeparateGpuMeshes || !useGPU || element == null) return;
+			if (!UseSeparateGpuMeshes || !useGPU) return;
+			ReleaseRetiredGpuOutput();
+			if (element == null) return;
 			if (!HasGpuSource(element))
 			{
 				InvalidateGpuSource();
@@ -536,6 +611,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			StopAllCoroutines();
 			isCalculating = false;
 			needsRecalculation = false;
+			FinishGpuExpansion(false);
 			ClearGpuDisplay();
 			ResetGpuResult(GpuResult.Idle);
 		}
@@ -586,6 +662,8 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			if (counterCheckBuffer != null) counterCheckBuffer.Dispose();
 			gpuOutput?.Dispose();
 			spareGpuOutput?.Dispose();
+			replacedGpuOutput?.Dispose();
+			retiredGpuOutput?.Dispose();
 			if (cvmBuffer != null) cvmBuffer.Dispose();
 			if (cvBufferSingle != null) cvBufferSingle.Dispose();
 			if (dummyFloatBuffer != null) dummyFloatBuffer.Dispose();
@@ -667,6 +745,44 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			}
 		}
 
+		private void ValidateGpuCounterRange()
+		{
+			// IsosurfaceV5Tables emits at most four triangles for each valid cell.
+			long cells = checked(Math.Max(0L, dims[0] - 1L) * Math.Max(0L, dims[1] - 1L) * Math.Max(0L, dims[2] - 1L));
+			if (checked(cells * 4L) > uint.MaxValue)
+				throw new InvalidOperationException("The grid can overflow the GPU triangle counter.");
+		}
+
+		private void FinishGpuExpansion(bool published)
+		{
+			if (replacedGpuOutput == null) return;
+			retiredGpuOutput = published ? replacedGpuOutput : gpuOutput;
+			retiredGpuReadback = published ? null : pendingGpuReadback;
+			if (!published) gpuOutput = replacedGpuOutput;
+			replacedGpuOutput = null;
+			ReleaseRetiredGpuOutput();
+		}
+
+		private void ReleaseRetiredGpuOutput()
+		{
+			if (retiredGpuOutput == null ||
+			    (retiredGpuReadback is AsyncGPUReadbackRequest request && !request.done) ||
+			    (retiredGpuOutput.LastUse is GraphicsFence fence
+				    ? !fence.passed
+				    : retiredGpuOutput.LastDispatch > completedGpuDispatchSerial)) return;
+
+			// Destroy is deferred by Unity. Keep these bytes in the budget through this frame.
+			if (deferredGpuOutputFrame != Time.frameCount)
+			{
+				deferredGpuOutputFrame = Time.frameCount;
+				deferredGpuOutputBytes = 0;
+			}
+			deferredGpuOutputBytes = checked(deferredGpuOutputBytes + GetGpuOutputBytes(retiredGpuOutput.TriangleCapacity));
+			retiredGpuOutput.Dispose();
+			retiredGpuOutput = null;
+			retiredGpuReadback = null;
+		}
+
 		public void Calc()
 		{
 			if (element == null) return;
@@ -689,8 +805,11 @@ namespace VisAssets.SciVis.Structured.Isosurface
 		private IEnumerator CalcRoutine()
 		{
 			// On re-enable, wait for GPU work abandoned by the previous coroutine.
-			if (pendingGpuReadback is AsyncGPUReadbackRequest previous && !previous.done)
-				yield return new WaitUntil(() => previous.done);
+			if (pendingGpuReadback is AsyncGPUReadbackRequest previous)
+			{
+				if (!previous.done) yield return new WaitUntil(() => previous.done);
+				if (!previous.hasError) completedGpuDispatchSerial = gpuDispatchSerial;
+			}
 			pendingGpuReadback = null;
 
 			while (needsRecalculation)
@@ -705,7 +824,8 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				float requestedThreshold = threshold;
 				var sourceElement = element;
 				int sourceVersion = gpuSourceVersion;
-				AsyncGPUReadbackRequest request;
+				uint? requiredTriangles = null;
+				bool reuseExpandedOutput = false;
 				try
 				{
 					if (gpuInitializationError != null)
@@ -719,18 +839,14 @@ namespace VisAssets.SciVis.Structured.Isosurface
 							InvalidateGpuSource();
 							break;
 						}
+						ValidateGpuCounterRange();
 						if (gpuOutput == null) gpuOutput = CreateGpuOutputMesh(InitialGpuTriangleCapacity);
-						if (ReferenceEquals(gpuOutput, displayedGpuOutput))
-							throw new InvalidOperationException("The displayed isosurface mesh cannot be used for GPU output.");
-						SetGpuIndexCount(gpuOutput, 0);
 					}
 					if (gpuInputDirty)
 					{
 						PrepareDataBuffer();
 						gpuInputDirty = false;
 					}
-					request = DispatchGpuCalculation(requestedThreshold);
-					pendingGpuReadback = request;
 				}
 				catch (Exception ex)
 				{
@@ -738,30 +854,113 @@ namespace VisAssets.SciVis.Structured.Isosurface
 					break;
 				}
 
-				yield return new WaitUntil(() => request.done);
-				pendingGpuReadback = null;
+				// A second dispatch is available only to the same request, after a successful expansion.
+				for (int attempt = 0; attempt < 2; attempt++)
+				{
+					AsyncGPUReadbackRequest request;
+					try
+					{
+						if (UseSeparateGpuMeshes)
+						{
+							if (ReferenceEquals(gpuOutput, displayedGpuOutput))
+								throw new InvalidOperationException("The displayed isosurface mesh cannot be used for GPU output.");
+							SetGpuIndexCount(gpuOutput, 0);
+						}
+						request = DispatchGpuCalculation(requestedThreshold);
+						pendingGpuReadback = request;
+					}
+					catch (Exception ex)
+					{
+						FailGpuResult(ex.Message);
+						break;
+					}
 
-				if (version != gpuRequestVersion) continue;
-				if (!requestedThreshold.Equals(threshold) || pdf == null || !pdf.dataLoaded ||
-				    pdf.elements == null || pdf.elements.Length == 0 || !ReferenceEquals(pdf.elements[0], sourceElement) ||
-				    (UseSeparateGpuMeshes && (!HasGpuSource(sourceElement) || sourceVersion != gpuSourceVersion)) ||
-				    (activation != null && IsParentChange(activation.GetParentChanged())))
-				{
-					ResetGpuResult(GpuResult.Idle);
-					continue;
-				}
+					yield return new WaitUntil(() => request.done);
+					pendingGpuReadback = null;
+					if (!request.hasError) completedGpuDispatchSerial = gpuDispatchSerial;
+					if (!IsGpuRequestCurrent(version, requestedThreshold, sourceElement, sourceVersion))
+					{
+						// With a newer threshold queued for this input, reuse the allocation without publishing its contents.
+						reuseExpandedOutput = needsRecalculation && sourceVersion == gpuSourceVersion && HasGpuSource(sourceElement);
+						if (version == gpuRequestVersion) ResetGpuResult(GpuResult.Idle);
+						break;
+					}
 
-				try
-				{
-					if (request.hasError) FailGpuResult("GPU triangle counter readback failed.");
-					else ApplyGpuOutputCount(request.GetData<uint>()[0], requestedThreshold, sourceElement, sourceVersion);
+					try
+					{
+						if (request.hasError) throw new InvalidOperationException("GPU triangle counter readback failed.");
+						uint count = request.GetData<uint>()[0];
+						SetGeneratedGpuTriangleCount(count);
+						if (requiredTriangles.HasValue && count != requiredTriangles.Value)
+							throw new InvalidOperationException($"GPU regeneration produced {count:N0} triangles; expected {requiredTriangles.Value:N0}.");
+
+						if (!UseSeparateGpuMeshes || count <= (uint)gpuOutput.TriangleCapacity)
+						{
+							ApplyGpuOutputCount(count, requestedThreshold, sourceElement, sourceVersion);
+							FinishGpuExpansion(true);
+							break;
+						}
+
+						requiredTriangles = count;
+						GpuCalculationState = GpuResult.Expanding;
+					}
+					catch (Exception ex)
+					{
+						FailGpuResult(ex.Message);
+						break;
+					}
+
+					// If a reused expansion also falls short, release it before considering another candidate.
+					FinishGpuExpansion(false);
+					// Let newer UI or parent requests supersede this count before allocating.
+					yield return null;
+					if (!IsGpuRequestCurrent(version, requestedThreshold, sourceElement, sourceVersion))
+					{
+						if (version == gpuRequestVersion) ResetGpuResult(GpuResult.Idle);
+						break;
+					}
+
+					try
+					{
+						ReleaseRetiredGpuOutput();
+						if (retiredGpuOutput != null)
+						{
+							GpuCalculationState = GpuResult.CapacityExceeded;
+							GpuFailureReason = "The previous GPU output is still in use. Try the threshold again after it is released.";
+							break;
+						}
+						if (!TryGetExpandedGpuCapacity(requiredTriangles.Value, out int capacity, out string reason))
+						{
+							GpuCalculationState = GpuResult.CapacityExceeded;
+							GpuFailureReason = reason;
+							break;
+						}
+						if (!IsGpuRequestCurrent(version, requestedThreshold, sourceElement, sourceVersion)) break;
+
+						var expandedOutput = CreateGpuOutputMesh(capacity);
+						replacedGpuOutput = gpuOutput;
+						gpuOutput = expandedOutput;
+						if (!IsGpuRequestCurrent(version, requestedThreshold, sourceElement, sourceVersion)) break;
+					}
+					catch (Exception ex)
+					{
+						FailGpuResult($"Could not expand the GPU output mesh: {ex.Message}");
+						break;
+					}
 				}
-				catch (Exception ex)
-				{
-					FailGpuResult(ex.Message);
-				}
+				if (!reuseExpandedOutput) FinishGpuExpansion(false);
 			}
+			FinishGpuExpansion(false);
 			isCalculating = false;
+		}
+
+		private bool IsGpuRequestCurrent(int version, float requestedThreshold, DataElement source, int sourceVersion)
+		{
+			return version == gpuRequestVersion && isActiveAndEnabled && requestedThreshold.Equals(threshold) &&
+			       pdf != null && pdf.dataLoaded && pdf.elements != null && pdf.elements.Length > 0 &&
+			       ReferenceEquals(pdf.elements[0], source) &&
+			       (!UseSeparateGpuMeshes || (HasGpuSource(source) && sourceVersion == gpuSourceVersion)) &&
+			       (activation == null || !IsParentChange(activation.GetParentChanged()));
 		}
 
 		private AsyncGPUReadbackRequest DispatchGpuCalculation(float requestedThreshold)
@@ -798,7 +997,12 @@ namespace VisAssets.SciVis.Structured.Isosurface
 			shader.Dispatch(kernel, (dims[0] + (int)sx - 1) / (int)sx, (dims[1] + (int)sy - 1) / (int)sy, (dims[2] + (int)sz - 1) / (int)sz);
 
 			// Retain a completion marker even if CopyCount or Request fails to enqueue.
-			if (UseSeparateGpuMeshes) MarkGpuOutputUse(gpuOutput);
+			if (UseSeparateGpuMeshes)
+			{
+				gpuOutput.LastDispatch = ++gpuDispatchSerial;
+				gpuOutput.LastUse = null;
+				MarkGpuOutputUse(gpuOutput);
+			}
 			ComputeBuffer.CopyCount(counterBuffer, counterCheckBuffer, 0);
 			return AsyncGPUReadback.Request(counterCheckBuffer);
 		}
@@ -812,6 +1016,7 @@ namespace VisAssets.SciVis.Structured.Isosurface
 				DisplayedGpuThreshold = null;
 			}
 			GeneratedGpuTriangleCount = 0;
+			HasGeneratedGpuTriangleCount = false;
 			triCount = 0;
 			GpuFailureReason = null;
 			GpuCalculationState = state;
@@ -819,14 +1024,19 @@ namespace VisAssets.SciVis.Structured.Isosurface
 
 		private void FailGpuResult(string reason)
 		{
-			ResetGpuResult(GpuResult.Failed);
+			GpuCalculationState = GpuResult.Failed;
 			GpuFailureReason = reason;
+		}
+
+		private void SetGeneratedGpuTriangleCount(uint generatedTriangleCount)
+		{
+			GeneratedGpuTriangleCount = generatedTriangleCount;
+			HasGeneratedGpuTriangleCount = true;
+			triCount = (int)Math.Min(generatedTriangleCount, (uint)int.MaxValue);
 		}
 
 		private void ApplyGpuOutputCount(uint generatedTriangleCount, float requestedThreshold, DataElement source, int sourceVersion)
 		{
-			GeneratedGpuTriangleCount = generatedTriangleCount;
-			triCount = (int)Math.Min(generatedTriangleCount, (uint)int.MaxValue);
 			if (generatedTriangleCount > (uint)gpuOutput.TriangleCapacity)
 			{
 				GpuCalculationState = GpuResult.CapacityExceeded;

@@ -174,7 +174,7 @@ void CrossPoint(int edge, out float3 vert, out float3 norm, uint3 id)
 void AddTriangleGeom(float3 vert0, float3 vert1, float3 vert2, float3 norm0, float3 norm1, float3 norm2)
 {
 	uint count = counter.IncrementCounter();
-	if ((count * 3 + 2) >= maximumVertexNum) return;
+	if (count >= maximumVertexNum / 3u) return;
 
 	float4 color = GetColor();
 	uint vidx = count * 3;
