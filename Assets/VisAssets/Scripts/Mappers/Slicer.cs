@@ -212,6 +212,8 @@ namespace VisAssets.SciVis.Structured.Slicer
 		private float syncedSlice;
 
 		Mesh sliceMesh;
+		private int topologyWidth;
+		private int topologyHeight;
 		Texture2D texture;
 		Color[]   texcolor;
 		public int tri_idx = 0;
@@ -230,6 +232,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 			colors     = new List<Color>();
 			triangles  = new List<int>();
 			texture_uv = new List<Vector2>();
+			topologyWidth = topologyHeight = 0;
 
 			filterMode = FILTER_MODE.TRILINEAR;
 
@@ -487,6 +490,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 			if (sliceMesh != null) Destroy(sliceMesh);
 			if (texture != null) Destroy(texture);
 			sliceMesh = null;
+			topologyWidth = topologyHeight = 0;
 			texture = null;
 			texcolor = null;
 
@@ -542,17 +546,25 @@ namespace VisAssets.SciVis.Structured.Slicer
 			if (idx < 0 || idx >= Math.Max(1, slice_d - 1) || float.IsNaN(ratio) || float.IsInfinity(ratio))
 				throw new InvalidOperationException("Invalid slice interval.");
 
+			// All axes and grid types use the same row-major connectivity and UVs for a given width and height.
+			bool rebuildTopology = sliceMesh == null || topologyWidth != slice_w || topologyHeight != slice_h ||
+				sliceMesh.vertexCount != pointCount || sliceMesh.subMeshCount != 1 ||
+				sliceMesh.GetIndexCount(0) != indexCount || !sliceMesh.HasVertexAttribute(VertexAttribute.TexCoord0);
+
 			using (PrepareBuffersMarker.Auto())
 			{
 				vertices.Clear();
 				normals.Clear();
 				colors.Clear();
-				triangles.Clear();
-				texture_uv.Clear();
 
 				if (vertices.Capacity < pointCount) vertices.Capacity = pointCount;
-				if (texture_uv.Capacity < pointCount) texture_uv.Capacity = pointCount;
-				if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
+				if (rebuildTopology)
+				{
+					triangles.Clear();
+					texture_uv.Clear();
+					if (texture_uv.Capacity < pointCount) texture_uv.Capacity = pointCount;
+					if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
+				}
 
 				if (texture == null || texture.width != slice_w || texture.height != slice_h)
 				{
@@ -666,6 +678,23 @@ namespace VisAssets.SciVis.Structured.Slicer
 			else if (filterMode == FILTER_MODE.BILINEAR) texture.filterMode = FilterMode.Bilinear;
 			else texture.filterMode = FilterMode.Trilinear;
 
+			if (rebuildTopology)
+				BuildTopology(slice_w, slice_h);
+
+			using (MeshMarker.Auto())
+			{
+				var meshFilter = GetComponent<MeshFilter>();
+				if (meshFilter == null) throw new InvalidOperationException("Missing MeshFilter.");
+				meshFilter.sharedMesh = CreatePlane(rebuildTopology);
+				topologyWidth = slice_w;
+				topologyHeight = slice_h;
+			}
+
+			AssignTextureToMaterial();
+		}
+
+		private void BuildTopology(int slice_w, int slice_h)
+		{
 			using (IndicesMarker.Auto())
 			{
 				tri_idx = 0;
@@ -702,27 +731,21 @@ namespace VisAssets.SciVis.Structured.Slicer
 					for (int i = 0; i < slice_w; i++) texture_uv.Add(new Vector2(du * (float)i, v));
 				}
 			}
-
-			using (MeshMarker.Auto())
-			{
-				var meshFilter = GetComponent<MeshFilter>();
-				if (meshFilter == null) throw new InvalidOperationException("Missing MeshFilter.");
-				meshFilter.sharedMesh = CreatePlane();
-			}
-
-			AssignTextureToMaterial();
 		}
 
-		Mesh CreatePlane()
+		Mesh CreatePlane(bool rebuildTopology)
 		{
 			if (sliceMesh == null) sliceMesh = new Mesh();
-			else sliceMesh.Clear();
+			else if (rebuildTopology) sliceMesh.Clear();
 			var mesh = sliceMesh;
 
-			mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+			if (rebuildTopology) mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
 			mesh.SetVertices(vertices);
-			mesh.SetUVs(0, texture_uv);
-			mesh.SetTriangles(triangles, 0);
+			if (rebuildTopology)
+			{
+				mesh.SetUVs(0, texture_uv);
+				mesh.SetTriangles(triangles, 0);
+			}
 			using (NormalsMarker.Auto())
 			{
 				mesh.RecalculateNormals();
