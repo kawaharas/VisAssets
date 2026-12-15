@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
@@ -160,6 +161,21 @@ namespace VisAssets.SciVis.Structured.Slicer
 	/// </summary>
 	public class Slicer : MapperModuleTemplate
 	{
+		private static readonly ProfilerMarker TotalMarker = new ProfilerMarker("Slicer.Total");
+		private static readonly ProfilerMarker OnValidateMarker = new ProfilerMarker("Slicer.OnValidate");
+		private static readonly ProfilerMarker MaterialShaderMarker = new ProfilerMarker("Slicer.MaterialShader");
+		private static readonly ProfilerMarker AlphaCutoffMarker = new ProfilerMarker("Slicer.AlphaCutoff");
+		private static readonly ProfilerMarker AssignTextureMarker = new ProfilerMarker("Slicer.AssignTexture");
+		private static readonly ProfilerMarker PrepareBuffersMarker = new ProfilerMarker("Slicer.PrepareBuffers");
+		private static readonly ProfilerMarker SampleColorVerticesMarker = new ProfilerMarker("Slicer.SampleColorVertices");
+		private static readonly ProfilerMarker SetPixelsMarker = new ProfilerMarker("Slicer.SetPixels");
+		private static readonly ProfilerMarker ApplyMarker = new ProfilerMarker("Slicer.Apply");
+		private static readonly ProfilerMarker IndicesMarker = new ProfilerMarker("Slicer.Indices");
+		private static readonly ProfilerMarker UVMarker = new ProfilerMarker("Slicer.UV");
+		private static readonly ProfilerMarker MeshMarker = new ProfilerMarker("Slicer.Mesh");
+		private static readonly ProfilerMarker NormalsMarker = new ProfilerMarker("Slicer.Normals");
+		private static readonly ProfilerMarker BoundsMarker = new ProfilerMarker("Slicer.Bounds");
+
 		public enum FILTER_MODE
 		{
 			TRILINEAR,
@@ -331,6 +347,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		void OnValidate()
 		{
+			using var scope = OnValidateMarker.Auto();
 			if (!IsDataLoadedToParent()) return;
 
 			if (sliceHelper != null) sliceHelper.Validate();
@@ -346,6 +363,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 		/// </summary>
 		public void UpdateMaterialShader()
 		{
+			using var scope = MaterialShaderMarker.Auto();
 			var meshRenderer = GetComponent<MeshRenderer>();
 			if (meshRenderer == null) return;
 
@@ -374,6 +392,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 		/// </summary>
 		public void UpdateAlphaCutoff()
 		{
+			using var scope = AlphaCutoffMarker.Auto();
 			if (instancedMaterial != null && instancedMaterial.HasProperty("_Cutoff"))
 			{
 				instancedMaterial.SetFloat("_Cutoff", alphaCutoff);
@@ -385,6 +404,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 		/// </summary>
 		private void AssignTextureToMaterial()
 		{
+			using var scope = AssignTextureMarker.Auto();
 			if (instancedMaterial == null || texture == null) return;
 
 			instancedMaterial.mainTexture = texture;
@@ -486,6 +506,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		private bool TryCalc()
 		{
+			using var scope = TotalMarker.Auto();
 			try
 			{
 				if (sliceHelper == null) sliceHelper = new SliceHelper();
@@ -521,22 +542,25 @@ namespace VisAssets.SciVis.Structured.Slicer
 			if (idx < 0 || idx >= Math.Max(1, slice_d - 1) || float.IsNaN(ratio) || float.IsInfinity(ratio))
 				throw new InvalidOperationException("Invalid slice interval.");
 
-			vertices.Clear();
-			normals.Clear();
-			colors.Clear();
-			triangles.Clear();
-			texture_uv.Clear();
-
-			if (vertices.Capacity < pointCount) vertices.Capacity = pointCount;
-			if (texture_uv.Capacity < pointCount) texture_uv.Capacity = pointCount;
-			if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
-
-			if (texture == null || texture.width != slice_w || texture.height != slice_h)
+			using (PrepareBuffersMarker.Auto())
 			{
-				if (texture != null) Destroy(texture);
-				texture = new Texture2D(slice_w, slice_h, TextureFormat.RGBA32, true);
+				vertices.Clear();
+				normals.Clear();
+				colors.Clear();
+				triangles.Clear();
+				texture_uv.Clear();
+
+				if (vertices.Capacity < pointCount) vertices.Capacity = pointCount;
+				if (texture_uv.Capacity < pointCount) texture_uv.Capacity = pointCount;
+				if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
+
+				if (texture == null || texture.width != slice_w || texture.height != slice_h)
+				{
+					if (texture != null) Destroy(texture);
+					texture = new Texture2D(slice_w, slice_h, TextureFormat.RGBA32, true);
+				}
+				if (texcolor == null || texcolor.Length != pointCount) texcolor = new Color[pointCount];
 			}
-			if (texcolor == null || texcolor.Length != pointCount) texcolor = new Color[pointCount];
 
 			float[] values      = element.values;
 			float   values_min  = element.min;
@@ -549,124 +573,142 @@ namespace VisAssets.SciVis.Structured.Slicer
 			int stepY = sliceY ? 1 : 0;
 			int stepZ = sliceZ ? 1 : 0;
 
-			for (int j = 0; j < slice_h; j++)
+			using (SampleColorVerticesMarker.Auto())
 			{
-				for (int i = 0; i < slice_w; i++)
+				for (int j = 0; j < slice_h; j++)
 				{
-					int idx0, idx1;
-					sliceHelper.GetIndices(i, j, slice_w, slice_h, slice_d, idx, out idx0, out idx1);
-
-					float v0 = values != null ? values[idx0] : element.GetValue(idx0);
-					float ansf = 0;
-
-					if (slice_d == 1)
+					for (int i = 0; i < slice_w; i++)
 					{
-						ansf = v0;
-					}
-					else
-					{
-						float v1 = values != null ? values[idx1] : element.GetValue(idx1);
-						bool is_undef = false;
+						int idx0, idx1;
+						sliceHelper.GetIndices(i, j, slice_w, slice_h, slice_d, idx, out idx0, out idx1);
 
-						if (element.useUndef)
+						float v0 = values != null ? values[idx0] : element.GetValue(idx0);
+						float ansf = 0;
+
+						if (slice_d == 1)
 						{
-							if (v0 == element.undef || v1 == element.undef)
-							{
-								ansf     = element.undef;
-								is_undef = true;
-							}
+							ansf = v0;
 						}
-
-						if (!is_undef)
+						else
 						{
-							if (element.fieldType == FieldType.RECTILINEAR)
+							float v1 = values != null ? values[idx1] : element.GetValue(idx1);
+							bool is_undef = false;
+
+							if (element.useUndef)
 							{
-								ansf = v0 * (1f - ratio) + v1 * ratio;
+								if (v0 == element.undef || v1 == element.undef)
+								{
+									ansf     = element.undef;
+									is_undef = true;
+								}
 							}
-							else if (element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.IRREGULAR)
+
+							if (!is_undef)
 							{
-								if (sliceHelper.value == sliceHelper.value_min)
-								{
-									ansf = v0;
-								}
-								else if (sliceHelper.value == sliceHelper.value_max)
-								{
-									ansf = v1;
-								}
-								else
+								if (element.fieldType == FieldType.RECTILINEAR)
 								{
 									ansf = v0 * (1f - ratio) + v1 * ratio;
 								}
+								else if (element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.IRREGULAR)
+								{
+									if (sliceHelper.value == sliceHelper.value_min)
+									{
+										ansf = v0;
+									}
+									else if (sliceHelper.value == sliceHelper.value_max)
+									{
+										ansf = v1;
+									}
+									else
+									{
+										ansf = v0 * (1f - ratio) + v1 * ratio;
+									}
+								}
 							}
 						}
-					}
 
-					if (element.useUndef && ansf == element.undef)
-					{
-						texcolor[slice_w * j + i] = new Color(1f, 1f, 1f, 0);
-					}
-					else
-					{
-						var color = Mathf.Clamp((ansf - values_min) / values_diff, 0, 1f);
-						texcolor[slice_w * j + i] = GetColor(color);
-					}
+						if (element.useUndef && ansf == element.undef)
+						{
+							texcolor[slice_w * j + i] = new Color(1f, 1f, 1f, 0);
+						}
+						else
+						{
+							var color = Mathf.Clamp((ansf - values_min) / values_diff, 0, 1f);
+							texcolor[slice_w * j + i] = GetColor(color);
+						}
 
-					int ix = sliceX ? idx : i;
-					int iy = sliceX ? i : (sliceY ? idx : j);
-					int iz = sliceZ ? idx : j;
-					Vector3 pos = element.GetCoord(ix, iy, iz);
+						int ix = sliceX ? idx : i;
+						int iy = sliceX ? i : (sliceY ? idx : j);
+						int iz = sliceZ ? idx : j;
+						Vector3 pos = element.GetCoord(ix, iy, iz);
 
-					if (slice_d != 1)
-					{
-						Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
-						pos = pos + (next - pos) * ratio;
+						if (slice_d != 1)
+						{
+							Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
+							pos = pos + (next - pos) * ratio;
+						}
+
+						vertices.Add(pos);
 					}
-
-					vertices.Add(pos);
 				}
 			}
 
-			texture.SetPixels(texcolor, 0);
-			texture.Apply();
+			using (SetPixelsMarker.Auto())
+			{
+				texture.SetPixels(texcolor, 0);
+			}
+			using (ApplyMarker.Auto())
+			{
+				texture.Apply();
+			}
 
 			if (filterMode == FILTER_MODE.POINT) texture.filterMode = FilterMode.Point;
 			else if (filterMode == FILTER_MODE.BILINEAR) texture.filterMode = FilterMode.Bilinear;
 			else texture.filterMode = FilterMode.Trilinear;
 
-			tri_idx = 0;
-
-			for (int j = 0; j < slice_h - 1; j++)
+			using (IndicesMarker.Auto())
 			{
-				for (int i = 0; i < slice_w - 1; i++)
+				tri_idx = 0;
+
+				for (int j = 0; j < slice_h - 1; j++)
 				{
-					int v0 = slice_w * j + i;
-					int v1 = slice_w * (j + 1) + i;
-					int v2 = slice_w * j + (i + 1);
-					int v3 = slice_w * (j + 1) + (i + 1);
+					for (int i = 0; i < slice_w - 1; i++)
+					{
+						int v0 = slice_w * j + i;
+						int v1 = slice_w * (j + 1) + i;
+						int v2 = slice_w * j + (i + 1);
+						int v3 = slice_w * (j + 1) + (i + 1);
 
-					triangles.Add(v0);
-					triangles.Add(v1);
-					triangles.Add(v3);
-					triangles.Add(v0);
-					triangles.Add(v3);
-					triangles.Add(v2);
+						triangles.Add(v0);
+						triangles.Add(v1);
+						triangles.Add(v3);
+						triangles.Add(v0);
+						triangles.Add(v3);
+						triangles.Add(v2);
 
-					tri_idx += 2;
+						tri_idx += 2;
+					}
 				}
 			}
 
-			float du = 1f / (float)(slice_w - 1);
-			float dv = 1f / (float)(slice_h - 1);
-
-			for (int j = 0; j < slice_h; j++)
+			using (UVMarker.Auto())
 			{
-				float v = dv * (float)j;
-				for (int i = 0; i < slice_w; i++) texture_uv.Add(new Vector2(du * (float)i, v));
+				float du = 1f / (float)(slice_w - 1);
+				float dv = 1f / (float)(slice_h - 1);
+
+				for (int j = 0; j < slice_h; j++)
+				{
+					float v = dv * (float)j;
+					for (int i = 0; i < slice_w; i++) texture_uv.Add(new Vector2(du * (float)i, v));
+				}
 			}
 
-			var meshFilter = GetComponent<MeshFilter>();
-			if (meshFilter == null) throw new InvalidOperationException("Missing MeshFilter.");
-			meshFilter.sharedMesh = CreatePlane();
+			using (MeshMarker.Auto())
+			{
+				var meshFilter = GetComponent<MeshFilter>();
+				if (meshFilter == null) throw new InvalidOperationException("Missing MeshFilter.");
+				meshFilter.sharedMesh = CreatePlane();
+			}
 
 			AssignTextureToMaterial();
 		}
@@ -681,8 +723,14 @@ namespace VisAssets.SciVis.Structured.Slicer
 			mesh.SetVertices(vertices);
 			mesh.SetUVs(0, texture_uv);
 			mesh.SetTriangles(triangles, 0);
-			mesh.RecalculateNormals();
-			mesh.RecalculateBounds();
+			using (NormalsMarker.Auto())
+			{
+				mesh.RecalculateNormals();
+			}
+			using (BoundsMarker.Auto())
+			{
+				mesh.RecalculateBounds();
+			}
 
 			return mesh;
 		}
