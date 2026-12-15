@@ -115,6 +115,12 @@ Do not claim Unity compilation or device testing succeeded unless actually execu
 
 Development and validation environments are separate.
 
+### Verification status
+
+- Distinguish implementation, static checks, stub tests, Unity compilation, Editor tests, Player tests, and XR device tests.
+- Report the tested environment and the source of each result.
+- Do not infer success in an untested environment from results in another environment.
+
 ### Development project
 
 Used for local code changes, compilation checks, and initial functional testing.
@@ -151,5 +157,12 @@ If a problem outside that scope is discovered:
 - Report it clearly.
 - Explain its impact.
 - Do not expand the modification scope without authorization.
+
+### Task tracking
+
+- When authorized to update task records, check existing tasks before adding new ones.
+- Update matching tasks instead of creating duplicates.
+- Define the scope and acceptance criteria for each task.
+- Mark a task complete only when all acceptance criteria are met and the required verification results are recorded.
 
 The user performs final functional validation and decides when to commit and push changes.
