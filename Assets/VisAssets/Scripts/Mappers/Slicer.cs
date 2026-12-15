@@ -195,6 +195,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 		private int syncedAxis;
 		private float syncedSlice;
 
+		Mesh sliceMesh;
 		Texture2D texture;
 		Color[]   texcolor;
 		public int tri_idx = 0;
@@ -230,8 +231,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		public override int BodyFunc()
 		{
-			Calc();
-			return 1;
+			return TryCalc() ? 1 : 0;
 		}
 
 		public override void IdleFunc()
@@ -248,17 +248,32 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		public override void ReSetParameters()
 		{
-			if (pdf == null || pdf.elements == null || pdf.elements.Length == 0) return;
-
-			element = pdf.elements[0];
-			dims    = element.dims;
+			element = pdf != null && pdf.dataLoaded && pdf.elements != null && pdf.elements.Length > 0
+				? pdf.elements[0] : null;
+			dims = element?.dims;
 
 			if (sliceHelper == null) sliceHelper = new SliceHelper();
+			if (!HasValidInput())
+			{
+				ClearSlice();
+				return;
+			}
 			sliceHelper.Reset(element);
 		}
 
 		private void LateUpdate()
 		{
+			// The mapper update is skipped when the parent no longer has loaded data.
+			if (element != null && (!IsDataLoadedToParent() || pdf.elements == null ||
+				pdf.elements.Length == 0 || pdf.elements[0] != element))
+			{
+				element = null;
+				dims = null;
+				ClearSlice();
+			}
+			else if (sliceMesh != null && !HasValidInput())
+				ClearSlice();
+
 			if (UIPanel == null || !UIPanel.activeInHierarchy)
 			{
 				syncedPanel = null;
@@ -309,6 +324,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		private void OnDestroy()
 		{
+			if (sliceMesh != null) Destroy(sliceMesh);
 			if (instancedMaterial != null) Destroy(instancedMaterial);
 			if (texture != null) Destroy(texture);
 		}
@@ -420,15 +436,90 @@ namespace VisAssets.SciVis.Structured.Slicer
 			if (IsDataLoadedToParent()) ParameterChanged();
 		}
 
+		private bool HasValidInput()
+		{
+			if (element == null || !element.isActive || !element.HasValues ||
+				sliceHelper == null || (uint)sliceHelper.axis >= 3) return false;
+
+			var d = element.dims;
+			if (d == null || d.Length != 3 || d[0] <= 0 || d[1] <= 0 || d[2] <= 0) return false;
+			long plane = (long)d[0] * d[1];
+			if (plane > int.MaxValue || plane * d[2] != element.ValueCount) return false;
+
+			var coords = element.coords;
+			if (coords == null) return false;
+			if (element.fieldType == FieldType.IRREGULAR)
+				return coords.Length >= 4 && coords[3] != null && coords[3].Length / 3 >= element.ValueCount;
+
+			if (element.fieldType != FieldType.UNIFORM && element.fieldType != FieldType.RECTILINEAR)
+				return false;
+			if (coords.Length < 3) return false;
+			for (int i = 0; i < 3; i++)
+				if (coords[i] == null || coords[i].Length < d[i]) return false;
+			return true;
+		}
+
+		private void ClearSlice()
+		{
+			tri_idx = 0;
+			var meshFilter = GetComponent<MeshFilter>();
+			if (meshFilter != null && meshFilter.sharedMesh == sliceMesh) meshFilter.sharedMesh = null;
+			if (sliceMesh != null) Destroy(sliceMesh);
+			if (texture != null) Destroy(texture);
+			sliceMesh = null;
+			texture = null;
+			texcolor = null;
+
+			// Drop large staging arrays on failure or unload without resetting UI parameters.
+			vertices?.Clear();
+			texture_uv?.Clear();
+			triangles?.Clear();
+			if (vertices != null) vertices.Capacity = 0;
+			if (texture_uv != null) texture_uv.Capacity = 0;
+			if (triangles != null) triangles.Capacity = 0;
+		}
+
 		public void Calc()
 		{
-			if (element == null || element.values == null) return;
+			TryCalc();
+		}
 
-			if (vertices == null) InitModule();
-			if (sliceHelper == null) sliceHelper = new SliceHelper();
+		private bool TryCalc()
+		{
+			try
+			{
+				if (sliceHelper == null) sliceHelper = new SliceHelper();
+				if (!HasValidInput())
+					throw new InvalidOperationException("Missing or inactive input, invalid grid coordinates, axis or value count.");
 
-			float ratio;
-			int   idx = sliceHelper.GetIndexOfCuttingEdge(element, out ratio);
+				if (vertices == null) InitModule();
+				BuildSlice();
+				return true;
+			}
+			catch (Exception ex)
+			{
+				ClearSlice();
+				Debug.LogError($"Slicer: {ex.Message}");
+				return false;
+			}
+		}
+
+		private void BuildSlice()
+		{
+			sliceHelper.GetSliceDimensions(element, out int slice_w, out int slice_h, out int slice_d);
+			int pointCount = checked(slice_w * slice_h);
+			int indexCount = checked((slice_w - 1) * (slice_h - 1) * 6);
+			// Allow for managed staging, readable mesh/texture copies, mipmaps and GPU buffers.
+			const long estimatedBytesPerPoint = 192;
+			long budgetMiB = Application.platform == RuntimePlatform.Android ? 128 : 256;
+			int maxSize = SystemInfo.maxTextureSize;
+			if (slice_w < 2 || slice_h < 2 || slice_w > maxSize || slice_h > maxSize ||
+				pointCount * estimatedBytesPerPoint > budgetMiB * 1024 * 1024)
+				throw new InvalidOperationException($"Cannot render {slice_w} x {slice_h} slice. Each side must be 2..{maxSize} and the estimated slice cost within {budgetMiB} MiB.");
+
+			int idx = sliceHelper.GetIndexOfCuttingEdge(element, out float ratio);
+			if (idx < 0 || idx >= Math.Max(1, slice_d - 1) || float.IsNaN(ratio) || float.IsInfinity(ratio))
+				throw new InvalidOperationException("Invalid slice interval.");
 
 			vertices.Clear();
 			normals.Clear();
@@ -436,13 +527,16 @@ namespace VisAssets.SciVis.Structured.Slicer
 			triangles.Clear();
 			texture_uv.Clear();
 
-			int slice_w, slice_h, slice_d;
-			sliceHelper.GetSliceDimensions(element, out slice_w, out slice_h, out slice_d);
+			if (vertices.Capacity < pointCount) vertices.Capacity = pointCount;
+			if (texture_uv.Capacity < pointCount) texture_uv.Capacity = pointCount;
+			if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
 
-			if (texture != null) Destroy(texture);
-
-			texture  = new Texture2D(slice_w, slice_h, TextureFormat.RGBA32, true);
-			texcolor = new Color[slice_w * slice_h];
+			if (texture == null || texture.width != slice_w || texture.height != slice_h)
+			{
+				if (texture != null) Destroy(texture);
+				texture = new Texture2D(slice_w, slice_h, TextureFormat.RGBA32, true);
+			}
+			if (texcolor == null || texcolor.Length != pointCount) texcolor = new Color[pointCount];
 
 			float[] values      = element.values;
 			float   values_min  = element.min;
@@ -462,19 +556,21 @@ namespace VisAssets.SciVis.Structured.Slicer
 					int idx0, idx1;
 					sliceHelper.GetIndices(i, j, slice_w, slice_h, slice_d, idx, out idx0, out idx1);
 
+					float v0 = values != null ? values[idx0] : element.GetValue(idx0);
 					float ansf = 0;
 
 					if (slice_d == 1)
 					{
-						ansf = values[idx0];
+						ansf = v0;
 					}
 					else
 					{
+						float v1 = values != null ? values[idx1] : element.GetValue(idx1);
 						bool is_undef = false;
 
 						if (element.useUndef)
 						{
-							if (values[idx0] == element.undef || values[idx1] == element.undef)
+							if (v0 == element.undef || v1 == element.undef)
 							{
 								ansf     = element.undef;
 								is_undef = true;
@@ -485,21 +581,21 @@ namespace VisAssets.SciVis.Structured.Slicer
 						{
 							if (element.fieldType == FieldType.RECTILINEAR)
 							{
-								ansf = values[idx0] * (1f - ratio) + values[idx1] * ratio;
+								ansf = v0 * (1f - ratio) + v1 * ratio;
 							}
 							else if (element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.IRREGULAR)
 							{
 								if (sliceHelper.value == sliceHelper.value_min)
 								{
-									ansf = values[idx0];
+									ansf = v0;
 								}
 								else if (sliceHelper.value == sliceHelper.value_max)
 								{
-									ansf = values[idx1];
+									ansf = v1;
 								}
 								else
 								{
-									ansf = values[idx0] * (1f - ratio) + values[idx1] * ratio;
+									ansf = v0 * (1f - ratio) + v1 * ratio;
 								}
 							}
 						}
@@ -569,14 +665,17 @@ namespace VisAssets.SciVis.Structured.Slicer
 			}
 
 			var meshFilter = GetComponent<MeshFilter>();
-			if (meshFilter != null) meshFilter.sharedMesh = CreatePlane();
+			if (meshFilter == null) throw new InvalidOperationException("Missing MeshFilter.");
+			meshFilter.sharedMesh = CreatePlane();
 
 			AssignTextureToMaterial();
 		}
 
 		Mesh CreatePlane()
 		{
-			var mesh = new Mesh();
+			if (sliceMesh == null) sliceMesh = new Mesh();
+			else sliceMesh.Clear();
+			var mesh = sliceMesh;
 
 			mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
 			mesh.SetVertices(vertices);
