@@ -529,6 +529,13 @@ namespace VisAssets.SciVis.Structured.Slicer
 			}
 		}
 
+		private static bool HasFiniteSliceAxis(float[] axis, int count)
+		{
+			for (int i = 0; i < count; i++)
+				if (float.IsNaN(axis[i]) || float.IsInfinity(axis[i])) return false;
+			return true;
+		}
+
 		private void BuildSlice()
 		{
 			sliceHelper.GetSliceDimensions(element, out int slice_w, out int slice_h, out int slice_d);
@@ -607,8 +614,30 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 			using (SampleColorVerticesMarker.Auto())
 			{
+				// HasValidInput checked the axis lengths used by GetCoord for these grids.
+				bool useAxes = element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.RECTILINEAR;
+				float[] columns = null, rows = null;
+				float cut = 0f;
+				if (useAxes)
+				{
+					var coords = element.coords;
+					columns = coords[sliceX ? 1 : 0];
+					rows = coords[sliceZ ? 1 : 2];
+					float[] axis = coords[sliceHelper.axis];
+					cut = axis[idx];
+					if (slice_d != 1)
+					{
+						cut = cut + (axis[idx + 1] - cut) * ratio;
+						// Keep the original vector arithmetic for non-finite in-plane coordinates.
+						useAxes = HasFiniteSliceAxis(columns, slice_w) && HasFiniteSliceAxis(rows, slice_h);
+					}
+				}
+
+				// Match v + (v - v) * ratio even for -0. A single layer keeps the original sign.
+				float inPlaneZero = slice_d == 1 ? -0f : 0f * ratio;
 				for (int j = 0; j < slice_h; j++)
 				{
+					float row = useAxes ? rows[j] + inPlaneZero : 0f;
 					int rowOffset = baseOffset + j * rowStride;
 					for (int i = 0; i < slice_w; i++)
 					{
@@ -652,6 +681,14 @@ namespace VisAssets.SciVis.Structured.Slicer
 						{
 							var color = Mathf.Clamp((ansf - values_min) / values_diff, 0, 1f);
 							texcolor[slice_w * j + i] = GetColor(color);
+						}
+
+						if (useAxes)
+						{
+							float column = columns[i] + inPlaneZero;
+							vertices.Add(sliceX ? new Vector3(cut, column, row) :
+								sliceY ? new Vector3(column, cut, row) : new Vector3(column, row, cut));
+							continue;
 						}
 
 						int ix = sliceX ? idx : i;
