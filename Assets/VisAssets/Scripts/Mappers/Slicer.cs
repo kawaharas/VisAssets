@@ -585,14 +585,35 @@ namespace VisAssets.SciVis.Structured.Slicer
 			int stepY = sliceY ? 1 : 0;
 			int stepZ = sliceZ ? 1 : 0;
 
+			// X varies fastest in the volume. A single layer has no second sample.
+			int nx = element.dims[0];
+			int planeStride = checked(nx * element.dims[1]);
+			int columnStride = sliceX ? nx : 1;
+			int rowStride = sliceZ ? nx : planeStride;
+			int layerStride = slice_d == 1 ? 0 : (sliceX ? 1 : (sliceY ? nx : planeStride));
+
+			// Nonnegative strides make the last upper sample the maximum index.
+			long first = (long)idx * layerStride;
+			long last = checked(first + (long)(slice_h - 1) * rowStride +
+				(long)(slice_w - 1) * columnStride + layerStride);
+			if (first < 0 || last >= element.ValueCount)
+				throw new InvalidOperationException("Slice indices exceed the input value range.");
+			int baseOffset = checked((int)first);
+
+			float inverseRatio = 1f - ratio;
+			bool useEndpoints = element.fieldType != FieldType.RECTILINEAR;
+			bool useFirst = useEndpoints && sliceHelper.value == sliceHelper.value_min;
+			bool useLast = useEndpoints && sliceHelper.value == sliceHelper.value_max;
+
 			using (SampleColorVerticesMarker.Auto())
 			{
 				for (int j = 0; j < slice_h; j++)
 				{
+					int rowOffset = baseOffset + j * rowStride;
 					for (int i = 0; i < slice_w; i++)
 					{
-						int idx0, idx1;
-						sliceHelper.GetIndices(i, j, slice_w, slice_h, slice_d, idx, out idx0, out idx1);
+						int idx0 = rowOffset + i * columnStride;
+						int idx1 = idx0 + layerStride;
 
 						float v0 = values != null ? values[idx0] : element.GetValue(idx0);
 						float ansf = 0;
@@ -617,25 +638,9 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 							if (!is_undef)
 							{
-								if (element.fieldType == FieldType.RECTILINEAR)
-								{
-									ansf = v0 * (1f - ratio) + v1 * ratio;
-								}
-								else if (element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.IRREGULAR)
-								{
-									if (sliceHelper.value == sliceHelper.value_min)
-									{
-										ansf = v0;
-									}
-									else if (sliceHelper.value == sliceHelper.value_max)
-									{
-										ansf = v1;
-									}
-									else
-									{
-										ansf = v0 * (1f - ratio) + v1 * ratio;
-									}
-								}
+								if (useFirst) ansf = v0;
+								else if (useLast) ansf = v1;
+								else ansf = v0 * inverseRatio + v1 * ratio;
 							}
 						}
 
