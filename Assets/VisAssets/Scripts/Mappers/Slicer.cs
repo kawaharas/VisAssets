@@ -529,16 +529,9 @@ namespace VisAssets.SciVis.Structured.Slicer
 			}
 		}
 
-		private static bool HasFiniteSliceAxis(float[] axis, int count)
-		{
-			for (int i = 0; i < count; i++)
-				if (float.IsNaN(axis[i]) || float.IsInfinity(axis[i])) return false;
-			return true;
-		}
-
 		private void BuildSlice()
 		{
-			sliceHelper.GetSliceDimensions(element, out int slice_w, out int slice_h, out int slice_d);
+			sliceHelper.GetSliceDimensions(element, out int slice_w, out int slice_h, out _);
 			int pointCount = checked(slice_w * slice_h);
 			int indexCount = checked((slice_w - 1) * (slice_h - 1) * 6);
 			// Allow for managed staging, readable mesh/texture copies, mipmaps and GPU buffers.
@@ -549,9 +542,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 				pointCount * estimatedBytesPerPoint > budgetMiB * 1024 * 1024)
 				throw new InvalidOperationException($"Cannot render {slice_w} x {slice_h} slice. Each side must be 2..{maxSize} and the estimated slice cost within {budgetMiB} MiB.");
 
-			int idx = sliceHelper.GetIndexOfCuttingEdge(element, out float ratio);
-			if (idx < 0 || idx >= Math.Max(1, slice_d - 1) || float.IsNaN(ratio) || float.IsInfinity(ratio))
-				throw new InvalidOperationException("Invalid slice interval.");
+			var plan = new SlicePlan(element, sliceHelper);
 
 			// All axes and grid types use the same row-major connectivity and UVs for a given width and height.
 			bool rebuildTopology = sliceMesh == null || topologyWidth != slice_w || topologyHeight != slice_h ||
@@ -585,60 +576,20 @@ namespace VisAssets.SciVis.Structured.Slicer
 			float   values_min  = element.min;
 			float   values_diff = element.max - values_min;
 
-			bool sliceX = sliceHelper.axis == 0;
-			bool sliceY = sliceHelper.axis == 1;
-			bool sliceZ = !sliceX && !sliceY;
-			int stepX = sliceX ? 1 : 0;
-			int stepY = sliceY ? 1 : 0;
-			int stepZ = sliceZ ? 1 : 0;
-
-			// X varies fastest in the volume. A single layer has no second sample.
-			int nx = element.dims[0];
-			int planeStride = checked(nx * element.dims[1]);
-			int columnStride = sliceX ? nx : 1;
-			int rowStride = sliceZ ? nx : planeStride;
-			int layerStride = slice_d == 1 ? 0 : (sliceX ? 1 : (sliceY ? nx : planeStride));
-
-			// Nonnegative strides make the last upper sample the maximum index.
-			long first = (long)idx * layerStride;
-			long last = checked(first + (long)(slice_h - 1) * rowStride +
-				(long)(slice_w - 1) * columnStride + layerStride);
-			if (first < 0 || last >= element.ValueCount)
-				throw new InvalidOperationException("Slice indices exceed the input value range.");
-			int baseOffset = checked((int)first);
-
-			float inverseRatio = 1f - ratio;
-			bool useEndpoints = element.fieldType != FieldType.RECTILINEAR;
-			bool useFirst = useEndpoints && sliceHelper.value == sliceHelper.value_min;
-			bool useLast = useEndpoints && sliceHelper.value == sliceHelper.value_max;
+			int columnStride = plan.ColumnStride;
+			int layerStride = plan.LayerStride;
+			float ratio = plan.Ratio;
+			float inverseRatio = plan.InverseRatio;
+			bool useFirst = plan.UseFirst;
+			bool useLast = plan.UseLast;
 
 			using (SampleColorVerticesMarker.Auto())
 			{
-				// HasValidInput checked the axis lengths used by GetCoord for these grids.
-				bool useAxes = element.fieldType == FieldType.UNIFORM || element.fieldType == FieldType.RECTILINEAR;
-				float[] columns = null, rows = null;
-				float cut = 0f;
-				if (useAxes)
-				{
-					var coords = element.coords;
-					columns = coords[sliceX ? 1 : 0];
-					rows = coords[sliceZ ? 1 : 2];
-					float[] axis = coords[sliceHelper.axis];
-					cut = axis[idx];
-					if (slice_d != 1)
-					{
-						cut = cut + (axis[idx + 1] - cut) * ratio;
-						// Keep the original vector arithmetic for non-finite in-plane coordinates.
-						useAxes = HasFiniteSliceAxis(columns, slice_w) && HasFiniteSliceAxis(rows, slice_h);
-					}
-				}
-
-				// Match v + (v - v) * ratio even for -0. A single layer keeps the original sign.
-				float inPlaneZero = slice_d == 1 ? -0f : 0f * ratio;
+				var coordinates = new SliceCoordinates(in plan);
 				for (int j = 0; j < slice_h; j++)
 				{
-					float row = useAxes ? rows[j] + inPlaneZero : 0f;
-					int rowOffset = baseOffset + j * rowStride;
+					float row = coordinates.GetRowCoordinate(j);
+					int rowOffset = plan.BaseOffset + j * plan.RowStride;
 					for (int i = 0; i < slice_w; i++)
 					{
 						int idx0 = rowOffset + i * columnStride;
@@ -647,7 +598,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 						float v0 = values != null ? values[idx0] : element.GetValue(idx0);
 						float ansf = 0;
 
-						if (slice_d == 1)
+						if (plan.SingleLayer)
 						{
 							ansf = v0;
 						}
@@ -683,26 +634,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 							texcolor[slice_w * j + i] = GetColor(color);
 						}
 
-						if (useAxes)
-						{
-							float column = columns[i] + inPlaneZero;
-							vertices.Add(sliceX ? new Vector3(cut, column, row) :
-								sliceY ? new Vector3(column, cut, row) : new Vector3(column, row, cut));
-							continue;
-						}
-
-						int ix = sliceX ? idx : i;
-						int iy = sliceX ? i : (sliceY ? idx : j);
-						int iz = sliceZ ? idx : j;
-						Vector3 pos = element.GetCoord(ix, iy, iz);
-
-						if (slice_d != 1)
-						{
-							Vector3 next = element.GetCoord(ix + stepX, iy + stepY, iz + stepZ);
-							pos = pos + (next - pos) * ratio;
-						}
-
-						vertices.Add(pos);
+						vertices.Add(coordinates.GetPosition(i, j, row));
 					}
 				}
 			}
