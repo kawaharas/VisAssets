@@ -572,20 +572,16 @@ namespace VisAssets.SciVis.Structured.Slicer
 				if (texcolor == null || texcolor.Length != pointCount) texcolor = new Color[pointCount];
 			}
 
-			float[] values      = element.values;
-			float   values_min  = element.min;
-			float   values_diff = element.max - values_min;
+			float values_min  = element.min;
+			float values_diff = element.max - values_min;
 
 			int columnStride = plan.ColumnStride;
 			int layerStride = plan.LayerStride;
-			float ratio = plan.Ratio;
-			float inverseRatio = plan.InverseRatio;
-			bool useFirst = plan.UseFirst;
-			bool useLast = plan.UseLast;
 
 			using (SampleColorVerticesMarker.Auto())
 			{
 				var coordinates = new SliceCoordinates(in plan);
+				var sampling = new SliceSampling(in plan);
 				for (int j = 0; j < slice_h; j++)
 				{
 					float row = coordinates.GetRowCoordinate(j);
@@ -595,36 +591,10 @@ namespace VisAssets.SciVis.Structured.Slicer
 						int idx0 = rowOffset + i * columnStride;
 						int idx1 = idx0 + layerStride;
 
-						float v0 = values != null ? values[idx0] : element.GetValue(idx0);
-						float ansf = 0;
+						bool valid = sampling.TrySampleScalar(idx0, idx1, out float ansf);
 
-						if (plan.SingleLayer)
-						{
-							ansf = v0;
-						}
-						else
-						{
-							float v1 = values != null ? values[idx1] : element.GetValue(idx1);
-							bool is_undef = false;
-
-							if (element.useUndef)
-							{
-								if (v0 == element.undef || v1 == element.undef)
-								{
-									ansf     = element.undef;
-									is_undef = true;
-								}
-							}
-
-							if (!is_undef)
-							{
-								if (useFirst) ansf = v0;
-								else if (useLast) ansf = v1;
-								else ansf = v0 * inverseRatio + v1 * ratio;
-							}
-						}
-
-						if (element.useUndef && ansf == element.undef)
+						// Preserve the existing display rule for interpolated sentinel values.
+						if (!valid || (element.useUndef && ansf == element.undef))
 						{
 							texcolor[slice_w * j + i] = new Color(1f, 1f, 1f, 0);
 						}
