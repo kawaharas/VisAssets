@@ -12,7 +12,6 @@ using UnityEditor;
 
 namespace VisAssets.SciVis.Structured.Slicer
 {
-	using FieldType   = DataElement.FieldType;
 	using ModuleState = Activation.ModuleState;
 
 	// =========================================================================
@@ -461,25 +460,7 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		private bool HasValidInput()
 		{
-			if (element == null || !element.isActive || !element.HasValues ||
-				sliceHelper == null || (uint)sliceHelper.axis >= 3) return false;
-
-			var d = element.dims;
-			if (d == null || d.Length != 3 || d[0] <= 0 || d[1] <= 0 || d[2] <= 0) return false;
-			long plane = (long)d[0] * d[1];
-			if (plane > int.MaxValue || plane * d[2] != element.ValueCount) return false;
-
-			var coords = element.coords;
-			if (coords == null) return false;
-			if (element.fieldType == FieldType.IRREGULAR)
-				return coords.Length >= 4 && coords[3] != null && coords[3].Length / 3 >= element.ValueCount;
-
-			if (element.fieldType != FieldType.UNIFORM && element.fieldType != FieldType.RECTILINEAR)
-				return false;
-			if (coords.Length < 3) return false;
-			for (int i = 0; i < 3; i++)
-				if (coords[i] == null || coords[i].Length < d[i]) return false;
-			return true;
+			return sliceHelper != null && SliceInputValidation.IsValid(element, sliceHelper.axis);
 		}
 
 		private void ClearSlice()
