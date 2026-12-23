@@ -22,8 +22,14 @@ namespace VisAssets.SciVis.Structured.Common
 			Axis = helper.axis;
 			helper.GetSliceDimensions(element, out Width, out Height, out Depth);
 			Interval = helper.GetIndexOfCuttingEdge(element, out Ratio);
-			if (Interval < 0 || Interval >= Math.Max(1, Depth - 1) || float.IsNaN(Ratio) || float.IsInfinity(Ratio))
-				throw new InvalidOperationException("Invalid slice interval.");
+			if (Interval < 0)
+				throw new InvalidOperationException($"Negative slice interval. Axis={Axis}, Interval={Interval}, Depth={Depth}.");
+			if (Interval >= Math.Max(1, Depth - 1))
+				throw new InvalidOperationException($"Slice interval at or above the exclusive limit. Axis={Axis}, Interval={Interval}, Depth={Depth}.");
+			if (float.IsNaN(Ratio))
+				throw new InvalidOperationException($"Slice ratio is NaN. Axis={Axis}, Interval={Interval}.");
+			if (float.IsInfinity(Ratio))
+				throw new InvalidOperationException($"Slice ratio is {(Ratio > 0 ? "+Infinity" : "-Infinity")}. Axis={Axis}, Interval={Interval}.");
 
 			SingleLayer = Depth == 1;
 			InverseRatio = 1f - Ratio;
@@ -43,8 +49,10 @@ namespace VisAssets.SciVis.Structured.Common
 			long first = (long)Interval * LayerStride;
 			long last = checked(first + (long)(Height - 1) * RowStride +
 				(long)(Width - 1) * ColumnStride + LayerStride);
-			if (first < 0 || last >= element.ValueCount)
-				throw new InvalidOperationException("Slice indices exceed the input value range.");
+			if (first < 0)
+				throw new InvalidOperationException($"Negative first slice index. Axis={Axis}, First={first}, Last={last}.");
+			if (last >= element.ValueCount)
+				throw new InvalidOperationException($"Last slice index out of range. Axis={Axis}, First={first}, Last={last}, ValueCount={element.ValueCount}.");
 			BaseOffset = checked((int)first);
 		}
 	}
