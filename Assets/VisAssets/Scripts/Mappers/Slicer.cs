@@ -249,6 +249,11 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		public override int BodyFunc()
 		{
+			// A slider event can arrive before a replacement is bound. Only a valid
+			// replacement can defer the work to LateUpdate's parent-change request.
+			var current = PublishedElement();
+			if (element == null || element != current)
+				return sliceHelper != null && SliceInputValidation.IsValid(current, sliceHelper.axis) ? 1 : 0;
 			return TryCalc() ? 1 : 0;
 		}
 
@@ -266,31 +271,52 @@ namespace VisAssets.SciVis.Structured.Slicer
 
 		public override void ReSetParameters()
 		{
-			element = pdf != null && pdf.dataLoaded && pdf.elements != null && pdf.elements.Length > 0
-				? pdf.elements[0] : null;
-			dims = element?.dims;
-
 			if (sliceHelper == null) sliceHelper = new SliceHelper();
+			element = PublishedElement();
+			dims = element?.dims;
 			if (!HasValidInput())
 			{
-				ClearSlice();
+				InvalidateInput();
 				return;
 			}
 			sliceHelper.Reset(element);
 		}
 
+		private DataElement PublishedElement()
+		{
+			return IsDataLoadedToParent() && pdf.elements != null && pdf.elements.Length > 0
+				? pdf.elements[0] : null;
+		}
+
+		private void InvalidateInput()
+		{
+			element = null;
+			dims = null;
+			if (sliceMesh != null || texture != null) ClearSlice();
+		}
+
 		private void LateUpdate()
 		{
-			// The mapper update is skipped when the parent no longer has loaded data.
-			if (element != null && (!IsDataLoadedToParent() || pdf.elements == null ||
-				pdf.elements.Length == 0 || pdf.elements[0] != element))
+			// Check the publication even when Update skipped an unloaded parent or after re-enable.
+			var current = PublishedElement();
+			if (sliceHelper == null || !SliceInputValidation.IsValid(current, sliceHelper.axis))
 			{
-				element = null;
-				dims = null;
-				ClearSlice();
+				InvalidateInput();
 			}
-			else if (sliceMesh != null && !HasValidInput())
-				ClearSlice();
+			else if (current != element)
+			{
+				// Hide the previous slice but keep its buffers for a valid replacement.
+				if (element != null)
+				{
+					DetachSliceMesh();
+					element = null;
+					dims = null;
+				}
+
+				// A failed calculation keeps its binding, so it won't retry every frame.
+				if (activation != null && !IsParentChange(activation.GetParentChanged()))
+					activation.SetParentChanged(ModuleState.PARAMETER_CHANGED);
+			}
 
 			if (UIPanel == null || !UIPanel.activeInHierarchy)
 			{
@@ -463,11 +489,16 @@ namespace VisAssets.SciVis.Structured.Slicer
 			return sliceHelper != null && SliceInputValidation.IsValid(element, sliceHelper.axis);
 		}
 
+		private void DetachSliceMesh()
+		{
+			var meshFilter = GetComponent<MeshFilter>();
+			if (meshFilter != null && meshFilter.sharedMesh == sliceMesh) meshFilter.sharedMesh = null;
+		}
+
 		private void ClearSlice()
 		{
 			tri_idx = 0;
-			var meshFilter = GetComponent<MeshFilter>();
-			if (meshFilter != null && meshFilter.sharedMesh == sliceMesh) meshFilter.sharedMesh = null;
+			DetachSliceMesh();
 			if (sliceMesh != null) Destroy(sliceMesh);
 			if (texture != null) Destroy(texture);
 			sliceMesh = null;
