@@ -191,6 +191,7 @@ namespace VisAssets.SciVis.Structured.ContourLines
 		List<int>     indices;
 
 		private Material instancedMaterial;
+		private Mesh linesMesh;
 
 		public bool useSolidColor = false;
 		public Color solidColor = Color.white;
@@ -253,11 +254,53 @@ namespace VisAssets.SciVis.Structured.ContourLines
 		public override void SetParameters() {}
 		public override void GetParameters() {}
 
+		private DataElement PublishedElement()
+		{
+			return IsDataLoadedToParent() && pdf.elements != null && pdf.elements.Length > 0
+				? pdf.elements[0] : null;
+		}
+
+		private bool HasValidInput(DataElement input)
+		{
+			if (input == null || !input.isActive || input.values == null) return false;
+			if (sliceHelper != null && (sliceHelper.axis < 0 || sliceHelper.axis > 2)) return false;
+
+			// ContourLines reads a contiguous grid prefix and accepts trailing values.
+			var d = input.dims;
+			if (d == null || d.Length < 3 || d[0] <= 0 || d[1] <= 0 || d[2] <= 0) return false;
+			long plane = (long)d[0] * d[1];
+			if (plane > input.values.Length / d[2]) return false;
+
+			var coords = input.coords;
+			if (coords == null) return false;
+			if (input.fieldType == FieldType.IRREGULAR)
+				return coords.Length >= 4 && coords[3] != null && coords[3].Length / 3 >= plane * d[2];
+
+			if (input.fieldType != FieldType.UNIFORM && input.fieldType != FieldType.RECTILINEAR) return false;
+			if (coords.Length < 3) return false;
+			for (int i = 0; i < 3; i++)
+				if (coords[i] == null || coords[i].Length < d[i]) return false;
+			return true;
+		}
+
+		private void InvalidateInput()
+		{
+			element = null;
+			dims = null;
+			ReleaseLinesMesh();
+		}
+
 		public override void ReSetParameters()
 		{
-			if (pdf == null || pdf.elements == null || pdf.elements.Length == 0) return;
+			var current = PublishedElement();
+			if (!HasValidInput(current))
+			{
+				InvalidateInput();
+				return;
+			}
 
-			element = pdf.elements[0];
+			if (element != null && element != current) DetachLinesMesh();
+			element = current;
 			dims    = element.dims;
 
 			if (sliceHelper == null) sliceHelper = new SliceHelper();
@@ -266,6 +309,24 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 		private void LateUpdate()
 		{
+			// The mapper update can return before ReSetParameters when the parent is unloaded.
+			var current = PublishedElement();
+			if (!HasValidInput(current))
+			{
+				if (element != null || linesMesh != null) InvalidateInput();
+			}
+			else if (current != element)
+			{
+				if (element != null)
+				{
+					DetachLinesMesh();
+					element = null;
+					dims = null;
+				}
+				if (activation != null && !IsParentChange(activation.GetParentChanged()))
+					activation.SetParentChanged(ModuleState.PARAMETER_CHANGED);
+			}
+
 			if (UIPanel == null || !UIPanel.activeInHierarchy)
 			{
 				syncedPanel = null;
@@ -314,8 +375,25 @@ namespace VisAssets.SciVis.Structured.ContourLines
 			syncedSlice = sliceHelper.slice;
 		}
 
+		private void DetachLinesMesh()
+		{
+			if (linesMesh == null) return;
+			var filter = GetComponent<MeshFilter>();
+			if (filter != null && filter.sharedMesh == linesMesh) filter.sharedMesh = null;
+		}
+
+		private void ReleaseLinesMesh()
+		{
+			if (linesMesh == null) return;
+			DetachLinesMesh();
+			if (Application.isPlaying) Destroy(linesMesh);
+			else DestroyImmediate(linesMesh);
+			linesMesh = null;
+		}
+
 		private void OnDestroy()
 		{
+			ReleaseLinesMesh();
 			if (instancedMaterial != null) Destroy(instancedMaterial);
 		}
 
@@ -402,7 +480,18 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 		public void Calc()
 		{
-			if (element == null || element.values == null) return;
+			var current = PublishedElement();
+			if (!HasValidInput(current))
+			{
+				InvalidateInput();
+				return;
+			}
+			// A local parameter change can run before LateUpdate sees a replacement.
+			if (element != current)
+			{
+				DetachLinesMesh();
+				return;
+			}
 
 			if (vertices == null) InitModule();
 			if (sliceHelper == null) sliceHelper = new SliceHelper();
@@ -416,6 +505,12 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 			int slice_w, slice_h, slice_d;
 			sliceHelper.GetSliceDimensions(element, out slice_w, out slice_h, out slice_d);
+			if (idx < 0 || idx >= slice_d || (slice_d > 1 && idx == slice_d - 1))
+			{
+				// Keep the valid binding so a failed cut does not queue itself again.
+				ReleaseLinesMesh();
+				return;
+			}
 
 			// Step 1: Extract the 2D grid data (scalar values and 3D positions)
 			float[,] gridValues = new float[slice_w, slice_h];
@@ -554,7 +649,7 @@ namespace VisAssets.SciVis.Structured.ContourLines
 
 			// Step 4: Build Mesh
 			var meshFilter = GetComponent<MeshFilter>();
-			if (meshFilter != null) meshFilter.sharedMesh = CreateLinesMesh();
+			if (meshFilter != null) meshFilter.sharedMesh = UpdateLinesMesh();
 		}
 
 		private Vector3 GetEdgeIntersection(int edge, int i, int j, Vector3[,] pos, float[,] vals, float level)
@@ -586,19 +681,23 @@ namespace VisAssets.SciVis.Structured.ContourLines
 			return Vector3.Lerp(p1, p2, t);
 		}
 
-		Mesh CreateLinesMesh()
+		Mesh UpdateLinesMesh()
 		{
-			var mesh = new Mesh();
+			if (linesMesh == null)
+			{
+				linesMesh = new Mesh();
+				linesMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+			}
+			else linesMesh.Clear();
 
-			mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-			mesh.SetVertices(vertices);
-			mesh.SetColors(colors);
+			linesMesh.SetVertices(vertices);
+			linesMesh.SetColors(colors);
 
 			// Use Lines topology to draw discrete line segments
-			mesh.SetIndices(indices, MeshTopology.Lines, 0);
-			mesh.RecalculateBounds();
+			linesMesh.SetIndices(indices, MeshTopology.Lines, 0);
+			linesMesh.RecalculateBounds();
 
-			return mesh;
+			return linesMesh;
 		}
 	}
 }
